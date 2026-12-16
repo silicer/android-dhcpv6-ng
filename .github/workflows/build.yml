@@ -1,0 +1,46 @@
+name: Build Android DHCPv6 NG Module
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Run unit tests & sanitizer checks
+        run: |
+          make test
+          make test-san
+
+      - name: Lint shell scripts
+        run: |
+          sh -n module/customize.sh module/service.sh module/action.sh module/uninstall.sh \
+            module/scripts/dhcp6_manager.sh module/scripts/dhcp6_hook.sh \
+            module/META-INF/com/google/android/update-binary
+          if command -v shellcheck >/dev/null 2>&1; then
+            shellcheck -S error module/service.sh module/action.sh module/uninstall.sh \
+              module/scripts/dhcp6_manager.sh module/scripts/dhcp6_hook.sh
+          fi
+
+      - name: Setup Android NDK
+        uses: nttld/setup-ndk@v1
+        id: setup-ndk
+        with:
+          ndk-version: r27c
+
+      - name: Build Android PIE binaries & Magisk ZIP
+        env:
+          ANDROID_NDK_HOME: ${{ steps.setup-ndk.outputs.ndk-path }}
+        run: |
+          make android
+          make zip
+
+      - name: Upload Module Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: dhcpv6-client-ng
+          path: dist/dhcpv6-client-ng.zip

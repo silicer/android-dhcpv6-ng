@@ -1,0 +1,5 @@
+dist/
+module/bin/
+*.o
+*.log
+.DS_Store
