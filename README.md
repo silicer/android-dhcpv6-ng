@@ -1,4 +1,9 @@
+> **🤖 AI 项目声明：这是一个 AI 项目（AI Project）。**
+> 本仓库的代码、脚本、文档与测试主要由 AI 生成，并由维护者审阅、测试与维护。
+
 # Android DHCPv6 Client NG v2.0 (Android 11–17+)
+
+简体中文 | [English](README.en.md)
 
 一个干净、零外部依赖的 Magisk / KernelSU / APatch 模块，为 Android 提供全自动、零轮询、事件驱动的 **Stateful DHCPv6 (`IA_NA`)** 客户端支持，并提供开箱即用的 **KernelSU WebUI** 状态面板。
 
