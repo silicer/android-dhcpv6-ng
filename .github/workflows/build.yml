@@ -19,11 +19,11 @@ jobs:
       - name: Lint shell scripts
         run: |
           sh -n module/customize.sh module/service.sh module/action.sh module/uninstall.sh \
-            module/scripts/dhcp6_manager.sh module/scripts/dhcp6_hook.sh \
+            module/scripts/dhcp6_ctl.sh module/scripts/dhcp6_dns.sh \
             module/META-INF/com/google/android/update-binary
           if command -v shellcheck >/dev/null 2>&1; then
             shellcheck -S error module/service.sh module/action.sh module/uninstall.sh \
-              module/scripts/dhcp6_manager.sh module/scripts/dhcp6_hook.sh
+              module/scripts/dhcp6_ctl.sh module/scripts/dhcp6_dns.sh
           fi
 
       - name: Setup Android NDK

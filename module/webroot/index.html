@@ -1,0 +1,189 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+  <title>DHCPv6 Client NG</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand">
+        <div class="brand-title-row">
+          <h1>DHCPv6 Client NG</h1>
+          <span id="version-badge" class="badge badge-neutral">v2.0.0</span>
+        </div>
+        <p class="brand-sub">Stateful IA_NA · 零轮询 · 自动识别</p>
+      </div>
+      <div id="daemon-pill" class="status-pill status-stopped">
+        <span class="dot"></span>
+        <span id="daemon-pill-text">检测中...</span>
+      </div>
+    </div>
+
+    <nav class="tabs" role="tablist">
+      <button class="tab active" data-tab="overview" role="tab" aria-selected="true">状态总览</button>
+      <button class="tab" data-tab="config" role="tab" aria-selected="false">运行配置</button>
+      <button class="tab" data-tab="logs" role="tab" aria-selected="false">运行日志</button>
+    </nav>
+  </header>
+
+  <main class="container">
+    <div id="demo-banner" class="banner banner-warn hidden">
+      当前运行在非 KernelSU 浏览器预览模式下，正在展示模拟数据。刷入模块后可在 KernelSU / APatch WebUI 中实时控制。
+    </div>
+
+    <!-- Tab 1: Overview -->
+    <section id="tab-overview" class="tab-panel active">
+      <div class="actions-bar">
+        <button id="btn-refresh" class="btn btn-secondary">刷新状态</button>
+        <button id="btn-renew" class="btn btn-primary">续租 / 探测</button>
+        <button id="btn-toggle" class="btn btn-secondary">重启服务</button>
+      </div>
+
+      <section class="card">
+        <div class="card-header">
+          <h2>守护进程健康状态</h2>
+          <span id="meta-alarm" class="badge badge-neutral">--</span>
+        </div>
+        <div class="kv-grid">
+          <div class="kv">
+            <span class="k">进程 PID / 运行时长</span>
+            <span id="meta-pid-uptime" class="v mono">--</span>
+          </div>
+          <div class="kv">
+            <span class="k">UDP 546 占用者</span>
+            <span id="meta-udp546" class="v mono">--</span>
+          </div>
+          <div class="kv">
+            <span class="k">活跃 DHCPv6 Socket</span>
+            <span id="meta-sockets" class="v mono">--</span>
+          </div>
+          <div class="kv">
+            <span class="k">最近状态更新</span>
+            <span id="meta-updated" class="v mono">--</span>
+          </div>
+        </div>
+        <div class="duid-row">
+          <span class="k">持久化 Client DUID</span>
+          <button id="btn-copy-duid" class="copy-chip mono" title="点击复制">--</button>
+        </div>
+      </section>
+
+      <div id="managed-ifaces-list" class="stack"></div>
+
+      <section id="skipped-section" class="card hidden">
+        <div class="card-header">
+          <h2>已自动识别并跳过的接口</h2>
+          <span id="skipped-count" class="badge badge-neutral">0</span>
+        </div>
+        <div id="skipped-ifaces-list" class="skipped-list"></div>
+      </section>
+    </section>
+
+    <!-- Tab 2: Config -->
+    <section id="tab-config" class="tab-panel">
+      <form id="config-form" class="card stack-sm">
+        <div class="card-header">
+          <h2>模块配置（热更新）</h2>
+          <span class="hint">保存后立即发送 SIGHUP 生效，无需重启手机</span>
+        </div>
+
+        <label class="field">
+          <span class="field-label">接口发现模式 (INTERFACE_MODE)</span>
+          <select id="cfg-iface-mode">
+            <option value="auto">auto — 自动识别 WLAN 客户端接口（跳过蜂窝/热点）</option>
+            <option value="custom">custom — 仅监听下方指定接口</option>
+          </select>
+        </label>
+
+        <label id="cfg-custom-ifaces-wrap" class="field hidden">
+          <span class="field-label">指定接口列表 (INTERFACES，空格分隔)</span>
+          <input id="cfg-interfaces" type="text" placeholder="wlan0" autocomplete="off" spellcheck="false">
+        </label>
+
+        <label class="field-row">
+          <div>
+            <div class="field-label">自动纳管有线以太网 (INCLUDE_ETHERNET)</div>
+            <div class="field-desc">插入 USB/OTG 网卡 (eth0) 时自动启用 DHCPv6</div>
+          </div>
+          <input id="cfg-include-eth" type="checkbox" class="switch">
+        </label>
+
+        <label class="field">
+          <span class="field-label">收发工作模式 (MODE)</span>
+          <select id="cfg-mode">
+            <option value="raw">raw — AF_PACKET + BPF 旁路（推荐，彻底避开 546 冲突）</option>
+            <option value="auto">auto — 先试标准 UDP/546，冲突时自动切换旁路</option>
+          </select>
+        </label>
+
+        <label class="field">
+          <span class="field-label">RA M=0（SLAAC Only）探测策略 (PROBE_WHEN_M0)</span>
+          <select id="cfg-probe-m0">
+            <option value="once">once — 快速探测 1~2 次兼容异常路由器后静默（推荐）</option>
+            <option value="strict">strict — 严格遵循 RA，M=0 时零发包完全静默</option>
+          </select>
+        </label>
+
+        <label class="field">
+          <span class="field-label">DHCPv6 DNS 重定向模式 (DNS_MODE)</span>
+          <select id="cfg-dns-mode">
+            <option value="auto">auto — 仅无 IPv4 且无 RA RDNSS 时自动接管（推荐）</option>
+            <option value="always">always — 始终通过 ip6tables 重定向端口 53</option>
+            <option value="off">off — 永不修改 ip6tables NAT</option>
+          </select>
+        </label>
+
+        <label class="field-row">
+          <div>
+            <div class="field-label">同步 Android 策略路由表 (SYNC_ANDROID_ROUTE)</div>
+            <div class="field-desc">自动检查并补全接口独立路由表中的 IPv6 默认路由</div>
+          </div>
+          <input id="cfg-sync-route" type="checkbox" class="switch">
+        </label>
+
+        <label class="field-row">
+          <div>
+            <div class="field-label">关闭 Captive Portal 断网误判 (DISABLE_CAPTIVE_PORTAL)</div>
+            <div class="field-desc">纯 IPv6 环境反复弹窗提示“无法连接互联网”时开启</div>
+          </div>
+          <input id="cfg-captive" type="checkbox" class="switch">
+        </label>
+
+        <label class="field-row">
+          <div>
+            <div class="field-label">详细调试日志 (VERBOSE)</div>
+            <div class="field-desc">记录 RA 标志与状态机细节到 dhcp6.log</div>
+          </div>
+          <input id="cfg-verbose" type="checkbox" class="switch">
+        </label>
+
+        <div class="actions-bar">
+          <button type="button" id="btn-reload-cfg" class="btn btn-secondary">从当前读取</button>
+          <button type="submit" id="btn-save-cfg" class="btn btn-primary">保存并热加载</button>
+        </div>
+      </form>
+    </section>
+
+    <!-- Tab 3: Logs -->
+    <section id="tab-logs" class="tab-panel">
+      <div class="actions-bar">
+        <button id="btn-refresh-logs" class="btn btn-secondary">刷新日志</button>
+        <button id="btn-copy-logs" class="btn btn-secondary">复制日志</button>
+      </div>
+      <section class="card">
+        <div class="card-header">
+          <h2>最近日志（最后 80 行）</h2>
+          <span class="hint mono">/data/adb/dhcpv6_ng/run/dhcp6.log</span>
+        </div>
+        <pre id="log-box" class="log-box mono">加载中...</pre>
+      </section>
+    </section>
+  </main>
+
+  <div id="toast" class="toast hidden"></div>
+  <script src="app.js"></script>
+</body>
+</html>

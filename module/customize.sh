@@ -29,7 +29,7 @@ if [ -f "$DATA_DIR/bin/dhcp6na" ]; then
   ui_print "- Preserved custom dhcp6na binary"
 fi
 
-# Clean replace runtime data directory (fixes nested directory bug on upgrade)
+# Clean replace runtime data directory (removes obsolete v1 scripts & prevents nested dirs)
 rm -rf "$DATA_DIR/bin" "$DATA_DIR/scripts"
 mkdir -p "$DATA_DIR/bin" "$DATA_DIR/scripts" "$DATA_DIR/run"
 
@@ -61,14 +61,15 @@ ABI="$(getprop ro.product.cpu.abi)"
 ui_print "- Device ABI: $ABI"
 if [ ! -f "$DATA_DIR/bin/dhcp6na-$ABI" ] && [ ! -f "$DATA_DIR/bin/dhcp6na" ]; then
   ui_print "! Warning: No prebuilt dhcp6na binary found for $ABI."
-  ui_print "! Please build src/dhcp6na.c and place it at $DATA_DIR/bin/dhcp6na"
+  ui_print "! Please build the project and place dhcp6na at $DATA_DIR/bin/dhcp6na"
 fi
 
-# Set clean permissions
+# Set clean permissions (including KernelSU WebUI under $MODPATH/webroot)
 set_perm_recursive "$MODPATH" 0 0 0755 0644
 set_perm "$MODPATH/service.sh" 0 0 0755
 set_perm "$MODPATH/action.sh" 0 0 0755
 set_perm "$MODPATH/uninstall.sh" 0 0 0755
+[ -d "$MODPATH/webroot" ] && set_perm_recursive "$MODPATH/webroot" 0 0 0755 0644
 
 set_perm_recursive "$DATA_DIR" 0 0 0755 0644
 set_perm_recursive "$DATA_DIR/bin" 0 0 0755 0755

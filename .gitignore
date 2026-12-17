@@ -1,5 +1,6 @@
 dist/
 module/bin/
+review/
 *.o
 *.log
 .DS_Store

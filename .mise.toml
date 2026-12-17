@@ -1,0 +1,27 @@
+# Toolchain managed by mise.
+# `mise install` provisions the Android SDK command-line tools, and
+# `mise run ndk` installs NDK r27c into the mise-managed Android SDK.
+[tools]
+android-sdk = "23.0"
+java = "21.0.2"
+
+[tasks.test]
+description = "Run host unit tests and sanitizer checks"
+run = "make test && make test-san"
+
+[tasks.ndk]
+description = "Install Android NDK r27c (27.2.12479018) into the mise-managed SDK"
+run = 'sdkmanager --install "ndk;27.2.12479018"'
+
+[tasks.android]
+description = "Cross-compile dhcp6na PIE binaries for arm64-v8a, armeabi-v7a, x86_64"
+run = 'ANDROID_NDK_HOME="${ANDROID_HOME:?ANDROID_HOME not set; run via mise}/ndk/27.2.12479018" make android'
+
+[tasks.zip]
+description = "Package the flashable module ZIP into dist/"
+depends = ["android"]
+run = "make zip"
+
+[tasks.build]
+description = "Run tests, cross-compile, and package the module ZIP"
+depends = ["test", "zip"]

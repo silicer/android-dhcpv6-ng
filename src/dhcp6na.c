@@ -1,193 +1,98 @@
 /*
- * dhcp6na.c - Lightweight Stateful DHCPv6 (IA_NA) Client for Android (11 - 17+)
+ * dhcp6na.c - Unified Single-Process Event-Driven Stateful DHCPv6 (IA_NA) Daemon
+ *             for Android (11 - 17+)
  *
- * Key feature:
- *   Modern Android (especially Android 15/16/17 NetworkStack) binds UDP port 546
- *   for DHCPv6-PD, causing traditional DHCPv6 clients (wide-dhcpv6 / odhcp6c)
- *   to fail with EADDRINUSE ("Address already in use").
- *
- *   dhcp6na attempts a standard AF_INET6 UDP/546 socket (auto mode) or directly
- *   uses an AF_PACKET/SOCK_DGRAM socket with a kernel BPF filter for UDP dst
- *   port 546 (raw mode / EADDRINUSE fallback), allowing coexistence with
- *   Android's NetworkStack without modifying system_server.
+ * Key features:
+ *   - Single-process architecture: NETLINK_ROUTE + nl80211 + ICMPv6 RS/RA +
+ *     signalfd + timerfd(CLOCK_BOOTTIME_ALARM) + inotify (zero periodic polling).
+ *   - Automatic interface role classification (WLAN STA vs SoftAP/P2P vs Cellular).
+ *   - RA M/A/RDNSS-driven state machine: zero packets on SLAAC-only/IPv4-only
+ *     networks, Rapid Commit 1-RTT acquisition, CONFIRM on roaming/SSID change.
+ *   - Coexists with Android NetworkStack UDP/546 via AF_PACKET + kernel BPF,
+ *     closing DHCPv6 sockets during BOUND/DORMANT states.
+ *   - Direct netlink /128 address & Android per-interface policy route sync.
+ *   - Atomic JSON status snapshot for KernelSU WebUI and action.sh.
  *
  * License: MIT
  */
 
 #define _GNU_SOURCE
+#include "dhcp6.h"
+
 #include <arpa/inet.h>
+#include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
-#include <ifaddrs.h>
-#include <linux/filter.h>
-#include <linux/if_ether.h>
-#include <linux/if_packet.h>
-#include <net/if.h>
+#include <libgen.h>
+#include <linux/if_addr.h>
+#include <linux/if_link.h>
+#include <linux/netlink.h>
+#include <linux/rtnetlink.h>
 #include <net/if_arp.h>
-#include <netinet/in.h>
-#include <netinet/ip6.h>
-#include <netinet/udp.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdarg.h>
-#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/ioctl.h>
+#include <sys/inotify.h>
+#include <sys/signalfd.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/timerfd.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
-/* DHCPv6 Message Types (RFC 8415) */
-#define DHCP6_SOLICIT     1
-#define DHCP6_ADVERTISE   2
-#define DHCP6_REQUEST     3
-#define DHCP6_RENEW       5
-#define DHCP6_REBIND      6
-#define DHCP6_REPLY       7
-#define DHCP6_RELEASE     8
+#ifndef CLOCK_BOOTTIME_ALARM
+#define CLOCK_BOOTTIME_ALARM 9
+#endif
 
-/* DHCPv6 Options */
-#define OPT_CLIENTID      1
-#define OPT_SERVERID      2
-#define OPT_IA_NA         3
-#define OPT_IAADDR        5
-#define OPT_ORO           6
-#define OPT_PREFERENCE    7
-#define OPT_ELAPSED_TIME  8
-#define OPT_STATUS_CODE   13
-#define OPT_DNS_SERVERS   23
+#define MAX_IPV4_TRACKED 4
 
-/* DHCPv6 Status Codes (RFC 8415) */
-#define STATUS_SUCCESS       0
-#define STATUS_NO_ADDRS      2
-#define STATUS_NO_BINDING    3
-
-/* Linux /proc/net/if_inet6 flags */
-#define IFA_F_DADFAILED_FLAG 0x08U
-#define IFA_F_TENTATIVE_FLAG 0x40U
-
-#define DHCP6_CLIENT_PORT 546
-#define DHCP6_SERVER_PORT 547
-
-#define DHCP6_INFINITY    0xFFFFFFFFU
-#define MAX_DUID_LEN      130
-#define MAX_DNS_SERVERS   8
-#define MAX_PKT_SIZE      1500
-#define MAX_REQUEST_RETRY 5
-#define MAX_LOG_BYTES     524288
-
-enum client_state {
-    STATE_INIT = 0,
-    STATE_SOLICIT,
-    STATE_REQUEST,
-    STATE_BOUND,
-    STATE_RENEW,
-    STATE_REBIND
+struct iface_ipv4_track {
+    uint32_t addrs[MAX_IPV4_TRACKED];
+    int count;
 };
 
-struct dhcp6_config {
-    char iface[IFNAMSIZ];
-    char duid_file[256];
-    char hook_script[256];
-    char pid_file[256];
-    char log_file[256];
-    int force_raw;
-    int oneshot;
-    int verbose;
-};
+static struct dhcp6_daemon_cfg g_cfg;
+static struct dhcp6_daemon_meta g_meta;
+static struct dhcp6_iface g_ifaces[MAX_IFACES];
+static struct iface_ipv4_track g_ipv4[MAX_IFACES];
+static int g_iface_count = 0;
 
-struct dhcp6_lease {
-    uint32_t iaid;
-    uint8_t server_duid[MAX_DUID_LEN];
-    size_t server_duid_len;
-    struct in6_addr addr;
-    int has_addr;
-    int has_revoked_addr;
-    struct in6_addr revoked_addr;
-    uint32_t plft;
-    uint32_t vlft;
-    uint32_t t1;
-    uint32_t t2;
-    struct in6_addr dns[MAX_DNS_SERVERS];
-    int dns_count;
-    int preference;
-    uint16_t status_code;
-};
+static int g_rt_nl_fd = -1;
+static int g_ra_fd = -1;
+static int g_sig_fd = -1;
+static int g_timer_fd = -1;
+static int g_inotify_fd = -1;
+static clockid_t g_mono_clock = CLOCK_MONOTONIC;
 
-static volatile sig_atomic_t g_running = 1;
+static int g_running = 1;
+static int g_status_dirty = 1;
+static int g_captive_applied = -1;
+static int g_cli_force_raw = 0;
+static int g_cli_verbose = 0;
+static int g_nl_resync_needed = 0;
+static int g_resync_in_progress = 0;
+static int g_resync_seen_link[MAX_IFACES];
+static int g_resync_seen_ll[MAX_IFACES];
+static uint64_t g_oneshot_deadline_ms = 0;
 
-static void handle_signal(int sig) {
-    (void)sig;
-    g_running = 0;
-}
-
-static uint64_t now_ms(void) {
+static uint64_t now_boot_ms(void) {
     struct timespec ts;
-#ifdef CLOCK_BOOTTIME
-    if (clock_gettime(CLOCK_BOOTTIME, &ts) != 0) {
+    if (clock_gettime(g_mono_clock, &ts) != 0) {
         clock_gettime(CLOCK_MONOTONIC, &ts);
     }
-#else
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-#endif
     return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)ts.tv_nsec / 1000000ULL;
 }
 
-/* RFC 8415 Section 21.9: elapsed time in 1/100s, saturated at 0xFFFF */
-uint16_t dhcp6_elapsed_cs(uint64_t start_ms, uint64_t current_ms) {
-    if (current_ms <= start_ms) return 0;
-    uint64_t cs = (current_ms - start_ms) / 10ULL;
-    return (cs > 0xFFFFULL) ? 0xFFFFU : (uint16_t)cs;
-}
-
-/* Compute safe T1/T2/valid/preferred lifetimes without 32-bit overflow.
- * Preserves vlft == 0 (address revocation) and plft == 0 (deprecated address).
- */
-void dhcp6_compute_timers(uint32_t req_plft, uint32_t req_vlft,
-                          uint32_t req_t1, uint32_t req_t2,
-                          uint32_t *out_plft, uint32_t *out_vlft,
-                          uint32_t *out_t1, uint32_t *out_t2) {
-    if (req_vlft == 0) {
-        *out_plft = 0;
-        *out_vlft = 0;
-        *out_t1 = 0;
-        *out_t2 = 0;
-        return;
-    }
-
-    uint32_t vlft = req_vlft;
-    uint32_t plft = (req_plft > vlft) ? vlft : req_plft;
-
-    uint32_t t1, t2;
-    if (vlft == DHCP6_INFINITY) {
-        t1 = req_t1 ? req_t1 : DHCP6_INFINITY;
-        t2 = req_t2 ? req_t2 : DHCP6_INFINITY;
-        if (t2 < t1) t2 = t1;
-    } else {
-        t1 = req_t1 ? req_t1 : (vlft / 2U);
-        t2 = req_t2 ? req_t2 : (uint32_t)(((uint64_t)vlft * 4ULL) / 5ULL);
-        if (t1 == 0) t1 = 1;
-        if (t1 >= vlft) t1 = (vlft > 1) ? (vlft / 2U) : 1;
-        if (t2 <= t1) {
-            uint64_t next_t2 = (uint64_t)t1 + ((uint64_t)(vlft - t1) / 2ULL);
-            t2 = (next_t2 > vlft) ? vlft : (uint32_t)next_t2;
-            if (t2 <= t1) t2 = vlft;
-        }
-        if (t2 > vlft) t2 = vlft;
-    }
-
-    *out_plft = plft;
-    *out_vlft = vlft;
-    *out_t1 = t1;
-    *out_t2 = t2;
-}
-
-static void log_msg(const struct dhcp6_config *cfg, int verbose_only, const char *fmt, ...) {
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((format(printf, 3, 4)))
+#endif
+static void log_msg(const struct dhcp6_daemon_cfg *cfg, int verbose_only, const char *fmt, ...) {
+    if (!fmt) return;
     if (verbose_only && (!cfg || !cfg->verbose)) return;
 
     time_t t = time(NULL);
@@ -219,6 +124,19 @@ static void log_msg(const struct dhcp6_config *cfg, int verbose_only, const char
     if (fp) fclose(fp);
 }
 
+static void gen_xid(uint8_t xid[3]) {
+    int fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
+    if (fd >= 0) {
+        ssize_t n = read(fd, xid, 3);
+        close(fd);
+        if (n == 3) return;
+    }
+    uint32_t r = (uint32_t)rand();
+    xid[0] = (uint8_t)((r >> 16) & 0xFFU);
+    xid[1] = (uint8_t)((r >> 8) & 0xFFU);
+    xid[2] = (uint8_t)(r & 0xFFU);
+}
+
 static void write_pidfile_atomic(const char *pid_file) {
     if (!pid_file || !pid_file[0]) return;
     char tmp[300];
@@ -227,9 +145,7 @@ static void write_pidfile_atomic(const char *pid_file) {
     if (!pf) return;
     fprintf(pf, "%ld\n", (long)getpid());
     if (fclose(pf) == 0) {
-        if (rename(tmp, pid_file) != 0) {
-            unlink(tmp);
-        }
+        if (rename(tmp, pid_file) != 0) unlink(tmp);
     } else {
         unlink(tmp);
     }
@@ -242,121 +158,10 @@ static void remove_own_pidfile(const char *pid_file) {
     long recorded = 0;
     int matched = (fscanf(pf, "%ld", &recorded) == 1 && recorded == (long)getpid());
     fclose(pf);
-    if (matched) {
-        unlink(pid_file);
-    }
+    if (matched) unlink(pid_file);
 }
 
-/* Compute IPv6 UDP checksum (RFC 8200) */
-uint16_t dhcp6_udp_checksum(const struct in6_addr *src, const struct in6_addr *dst,
-                            const uint8_t *udp_pkt, size_t udp_len) {
-    uint32_t sum = 0;
-    const uint16_t *p;
-    size_t i;
-
-    p = (const uint16_t *)src;
-    for (i = 0; i < 8; i++) sum += ntohs(p[i]);
-
-    p = (const uint16_t *)dst;
-    for (i = 0; i < 8; i++) sum += ntohs(p[i]);
-
-    sum += (uint32_t)udp_len;
-    sum += IPPROTO_UDP;
-
-    for (i = 0; i + 1 < udp_len; i += 2) {
-        sum += ((uint32_t)udp_pkt[i] << 8) | (uint32_t)udp_pkt[i + 1];
-    }
-    if (udp_len & 1U) {
-        sum += ((uint32_t)udp_pkt[udp_len - 1] << 8);
-    }
-
-    while (sum >> 16) {
-        sum = (sum & 0xFFFFU) + (sum >> 16);
-    }
-    uint16_t res = (uint16_t)(~sum & 0xFFFFU);
-    return res == 0 ? 0xFFFFU : htons(res);
-}
-
-/* Check /proc/net/if_inet6 for a non-tentative, non-dadfailed link-local address */
-static int find_non_tentative_ll(const char *iface, struct in6_addr *ll_addr) {
-    FILE *f = fopen("/proc/net/if_inet6", "r");
-    if (!f) return -1;
-
-    char hex[33], dev[IFNAMSIZ + 8];
-    unsigned int idx, plen, scope, flags;
-    int found = 0;
-    while (fscanf(f, "%32s %x %x %x %x %23s", hex, &idx, &plen, &scope, &flags, dev) == 6) {
-        if (strcmp(dev, iface) != 0) continue;
-        if (scope != 0x20U) continue;
-        if (flags & (IFA_F_TENTATIVE_FLAG | IFA_F_DADFAILED_FLAG)) continue;
-        if (strlen(hex) == 32) {
-            uint8_t raw[16];
-            int ok = 1;
-            for (int i = 0; i < 16; i++) {
-                unsigned int byte = 0;
-                if (sscanf(hex + i * 2, "%2x", &byte) != 1) {
-                    ok = 0;
-                    break;
-                }
-                raw[i] = (uint8_t)byte;
-            }
-            if (ok) {
-                memcpy(ll_addr, raw, 16);
-                found = 1;
-                break;
-            }
-        }
-    }
-    fclose(f);
-    return found ? 1 : 0;
-}
-
-/* Get interface MAC address, hardware type, and link-local IPv6 address */
-static int get_iface_info(const char *iface, int *ifindex, uint8_t mac[6],
-                          unsigned short *hwtype, struct in6_addr *ll_addr) {
-    memset(mac, 0, 6);
-    if (hwtype) *hwtype = 0;
-
-    unsigned int idx = if_nametoindex(iface);
-    if (idx == 0) return -1;
-    *ifindex = (int)idx;
-
-    int fd = socket(AF_INET6, SOCK_DGRAM | SOCK_CLOEXEC, 0);
-    if (fd >= 0) {
-        struct ifreq ifr;
-        memset(&ifr, 0, sizeof(ifr));
-        snprintf(ifr.ifr_name, sizeof(ifr.ifr_name), "%s", iface);
-        if (ioctl(fd, SIOCGIFHWADDR, &ifr) == 0) {
-            if (hwtype) *hwtype = ifr.ifr_hwaddr.sa_family;
-            memcpy(mac, ifr.ifr_hwaddr.sa_data, 6);
-        }
-        close(fd);
-    }
-
-    int proc_rc = find_non_tentative_ll(iface, ll_addr);
-    if (proc_rc == 1) return 0;
-    if (proc_rc == 0) return -2;
-
-    struct ifaddrs *ifap = NULL, *ifa;
-    int found_ll = 0;
-    if (getifaddrs(&ifap) == 0) {
-        for (ifa = ifap; ifa != NULL; ifa = ifa->ifa_next) {
-            if (!ifa->ifa_addr || ifa->ifa_addr->sa_family != AF_INET6) continue;
-            if (strcmp(ifa->ifa_name, iface) != 0) continue;
-            struct sockaddr_in6 *sin6 = (struct sockaddr_in6 *)ifa->ifa_addr;
-            if (IN6_IS_ADDR_LINKLOCAL(&sin6->sin6_addr)) {
-                *ll_addr = sin6->sin6_addr;
-                found_ll = 1;
-                break;
-            }
-        }
-        freeifaddrs(ifap);
-    }
-    return found_ll ? 0 : -2;
-}
-
-/* Load or atomically generate persistent DUID-LLT (Type 1) */
-static size_t load_or_create_duid(const char *path, const uint8_t mac[6],
+static size_t load_or_create_duid(const char *path, const uint8_t mac_hint[6],
                                   uint8_t *out, size_t max_len) {
     if (max_len < 14) return 0;
     if (path && path[0]) {
@@ -372,7 +177,25 @@ static size_t load_or_create_duid(const char *path, const uint8_t mac[6],
         }
     }
 
-    /* DUID-LLT: type=1(2B), hwtype=1(2B), time(4B since 2000-01-01), mac(6B) */
+    uint8_t mac[6];
+    memcpy(mac, mac_hint, 6);
+    int all_zero = 1;
+    for (int i = 0; i < 6; i++) {
+        if (mac[i] != 0) {
+            all_zero = 0;
+            break;
+        }
+    }
+    if (all_zero) {
+        int ufd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
+        if (ufd >= 0) {
+            ssize_t r = read(ufd, mac, 6);
+            close(ufd);
+            (void)r;
+        }
+        mac[0] = (uint8_t)((mac[0] & 0xFEU) | 0x02U);
+    }
+
     time_t now_t = time(NULL);
     uint64_t unix_s = (now_t > 946684800) ? (uint64_t)(now_t - 946684800) : 0ULL;
     uint32_t t = (uint32_t)(unix_s & 0xFFFFFFFFULL);
@@ -405,10 +228,8 @@ static size_t load_or_create_duid(const char *path, const uint8_t mac[6],
                                 return n;
                             }
                         }
-                    } else {
-                        if (rename(tmp, path) != 0) {
-                            unlink(tmp);
-                        }
+                    } else if (rename(tmp, path) != 0) {
+                        unlink(tmp);
                     }
                 } else {
                     unlink(tmp);
@@ -421,866 +242,2168 @@ static size_t load_or_create_duid(const char *path, const uint8_t mac[6],
     return 14;
 }
 
-static size_t append_opt(uint8_t *buf, size_t offset, size_t cap,
-                         uint16_t code, const void *data, uint16_t len) {
-    if (offset == 0 || cap < 4U + (size_t)len || offset > cap - 4U - (size_t)len) {
+static char *trim_ws(char *s) {
+    while (*s && isspace((unsigned char)*s)) s++;
+    size_t n = strlen(s);
+    while (n > 0 && isspace((unsigned char)s[n - 1])) {
+        s[--n] = '\0';
+    }
+    return s;
+}
+
+static void strip_quotes(char *s) {
+    size_t n = strlen(s);
+    if (n >= 2 && ((s[0] == '"' && s[n - 1] == '"') ||
+                   (s[0] == '\'' && s[n - 1] == '\''))) {
+        memmove(s, s + 1, n - 2);
+        s[n - 2] = '\0';
+    }
+}
+
+static void set_default_cfg(struct dhcp6_daemon_cfg *cfg) {
+    cfg->iface_mode = IFACE_MODE_AUTO;
+    cfg->custom_iface_count = 1;
+    snprintf(cfg->custom_ifaces[0], IFNAMSIZ, "wlan0");
+    cfg->include_ethernet = 0;
+    cfg->force_raw = 1;
+    cfg->probe_m0 = PROBE_M0_ONCE;
+    cfg->sync_android_route = 1;
+    cfg->dns_mode = DNS_MODE_AUTO;
+    cfg->disable_captive_portal = 0;
+    cfg->verbose = g_cli_verbose ? 1 : 0;
+}
+
+static void load_config_file(struct dhcp6_daemon_cfg *cfg) {
+    set_default_cfg(cfg);
+
+    if (cfg->single_iface[0]) {
+        cfg->iface_mode = IFACE_MODE_CUSTOM;
+        cfg->custom_iface_count = 1;
+        snprintf(cfg->custom_ifaces[0], IFNAMSIZ, "%s", cfg->single_iface);
+        if (g_cli_force_raw) cfg->force_raw = 1;
+        if (g_cli_verbose) cfg->verbose = 1;
+        return;
+    }
+
+    if (!cfg->config_file[0]) return;
+    FILE *f = fopen(cfg->config_file, "r");
+    if (!f) return;
+
+    int dns_mode_explicit = 0;
+    int legacy_dns_nat = -1;
+    char line[512];
+
+    while (fgets(line, sizeof(line), f)) {
+        char *p = trim_ws(line);
+        if (!p[0] || p[0] == '#') continue;
+
+        char *eq = strchr(p, '=');
+        if (!eq) continue;
+        *eq = '\0';
+        char *key = trim_ws(p);
+        char *val = trim_ws(eq + 1);
+        strip_quotes(val);
+
+        if (strcmp(key, "INTERFACE_MODE") == 0) {
+            cfg->iface_mode = (strcmp(val, "custom") == 0) ? IFACE_MODE_CUSTOM : IFACE_MODE_AUTO;
+        } else if (strcmp(key, "INTERFACES") == 0) {
+            cfg->custom_iface_count = 0;
+            char *savep = NULL;
+            char *tok = strtok_r(val, " \t,", &savep);
+            while (tok && cfg->custom_iface_count < MAX_CUSTOM_IFACES) {
+                snprintf(cfg->custom_ifaces[cfg->custom_iface_count++], IFNAMSIZ, "%s", tok);
+                tok = strtok_r(NULL, " \t,", &savep);
+            }
+        } else if (strcmp(key, "INCLUDE_ETHERNET") == 0) {
+            cfg->include_ethernet = (atoi(val) != 0) ? 1 : 0;
+        } else if (strcmp(key, "MODE") == 0) {
+            cfg->force_raw = (strcmp(val, "auto") == 0) ? 0 : 1;
+        } else if (strcmp(key, "PROBE_WHEN_M0") == 0) {
+            cfg->probe_m0 = (strcmp(val, "strict") == 0) ? PROBE_M0_STRICT : PROBE_M0_ONCE;
+        } else if (strcmp(key, "SYNC_ANDROID_ROUTE") == 0) {
+            cfg->sync_android_route = (atoi(val) != 0) ? 1 : 0;
+        } else if (strcmp(key, "DNS_MODE") == 0) {
+            dns_mode_explicit = 1;
+            if (strcmp(val, "always") == 0) cfg->dns_mode = DNS_MODE_ALWAYS;
+            else if (strcmp(val, "off") == 0) cfg->dns_mode = DNS_MODE_OFF;
+            else cfg->dns_mode = DNS_MODE_AUTO;
+        } else if (strcmp(key, "ENABLE_DNS_NAT") == 0) {
+            legacy_dns_nat = atoi(val);
+        } else if (strcmp(key, "DISABLE_CAPTIVE_PORTAL") == 0) {
+            cfg->disable_captive_portal = (atoi(val) != 0) ? 1 : 0;
+        } else if (strcmp(key, "VERBOSE") == 0) {
+            cfg->verbose = (atoi(val) != 0) ? 1 : 0;
+        }
+    }
+    fclose(f);
+
+    if (!dns_mode_explicit && legacy_dns_nat >= 0) {
+        cfg->dns_mode = (legacy_dns_nat != 0) ? DNS_MODE_ALWAYS : DNS_MODE_AUTO;
+    }
+    if (g_cli_force_raw) cfg->force_raw = 1;
+    if (g_cli_verbose) cfg->verbose = 1;
+}
+
+static int wait_child_with_timeout(pid_t pid, int pipe_fd, char *out, size_t out_cap,
+                                   int timeout_ms, int *out_status) {
+    uint64_t deadline = now_boot_ms() + (uint64_t)timeout_ms;
+    size_t total = 0;
+    int pipe_open = (pipe_fd >= 0);
+
+    while (pipe_open) {
+        uint64_t now = now_boot_ms();
+        if (now >= deadline) break;
+        uint64_t rem = deadline - now;
+        int wait_ms = (rem > 1000ULL) ? 1000 : (int)rem;
+        struct pollfd pfd = { .fd = pipe_fd, .events = POLLIN };
+        int pr = poll(&pfd, 1, wait_ms);
+        if (pr < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (pr == 0) continue;
+        if (pfd.revents & POLLIN) {
+            if (out && total + 1 < out_cap) {
+                ssize_t r = read(pipe_fd, out + total, out_cap - 1 - total);
+                if (r > 0) {
+                    total += (size_t)r;
+                    continue;
+                }
+                if (r == 0 || (r < 0 && errno != EAGAIN && errno != EINTR)) {
+                    pipe_open = 0;
+                }
+            } else {
+                char discard[128];
+                ssize_t r = read(pipe_fd, discard, sizeof(discard));
+                if (r == 0 || (r < 0 && errno != EAGAIN && errno != EINTR)) {
+                    pipe_open = 0;
+                }
+            }
+        } else if (pfd.revents & (POLLHUP | POLLERR)) {
+            pipe_open = 0;
+        }
+    }
+
+    if (out && out_cap > 0) {
+        out[total] = '\0';
+        out[strcspn(out, "\r\n")] = '\0';
+    }
+
+    int status = 0;
+    int reaped = 0;
+    for (;;) {
+        pid_t wp = waitpid(pid, &status, WNOHANG);
+        if (wp == pid) {
+            reaped = 1;
+            break;
+        }
+        if (wp < 0 && errno != EINTR) break;
+        uint64_t now = now_boot_ms();
+        if (now >= deadline) break;
+        uint64_t rem = deadline - now;
+        int step_ms = (rem > 20ULL) ? 20 : (int)rem;
+        poll(NULL, 0, step_ms);
+    }
+
+    if (!reaped) {
+        kill(pid, SIGTERM);
+        uint64_t kill_dl = now_boot_ms() + 200ULL;
+        for (;;) {
+            pid_t wp = waitpid(pid, &status, WNOHANG);
+            if (wp == pid) {
+                reaped = 1;
+                break;
+            }
+            if (wp < 0 && errno != EINTR) break;
+            if (now_boot_ms() >= kill_dl) break;
+            poll(NULL, 0, 20);
+        }
+        if (!reaped) {
+            kill(pid, SIGKILL);
+            while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+        }
+        if (out_status) *out_status = -1;
+        return -1;
+    }
+
+    if (out_status) *out_status = status;
+    return 0;
+}
+
+static void run_cmd_capture(const char *const argv[], char *out, size_t out_cap) {
+    if (out && out_cap > 0) out[0] = '\0';
+    int pipefd[2] = { -1, -1 };
+    if (out && pipe2(pipefd, O_CLOEXEC | O_NONBLOCK) < 0) return;
+
+    pid_t pid = fork();
+    if (pid == 0) {
+        sigset_t empty;
+        sigemptyset(&empty);
+        sigprocmask(SIG_SETMASK, &empty, NULL);
+        if (out) {
+            close(pipefd[0]);
+            dup2(pipefd[1], STDOUT_FILENO);
+            close(pipefd[1]);
+        }
+        int devnull = open("/dev/null", O_WRONLY | O_CLOEXEC);
+        if (devnull >= 0) {
+            dup2(devnull, STDERR_FILENO);
+            close(devnull);
+        }
+        execv(argv[0], (char *const *)(uintptr_t)argv);
+        _exit(127);
+    }
+
+    if (out) close(pipefd[1]);
+    if (pid > 0) {
+        int status = 0;
+        if (wait_child_with_timeout(pid, out ? pipefd[0] : -1, out, out_cap, 3000, &status) < 0) {
+            log_msg(&g_cfg, 0, "Warning: command %s timed out", argv[0]);
+        }
+    }
+    if (out) close(pipefd[0]);
+}
+
+static void build_run_sibling_path(const struct dhcp6_daemon_cfg *cfg,
+                                   const char *filename, char *out, size_t cap) {
+    const char *ref = cfg->status_file[0] ? cfg->status_file :
+                      (cfg->pid_file[0] ? cfg->pid_file : "");
+    if (ref[0]) {
+        char copy[256];
+        snprintf(copy, sizeof(copy), "%s", ref);
+        char *dir = dirname(copy);
+        snprintf(out, cap, "%s/%s", dir, filename);
+    } else {
+        snprintf(out, cap, "/data/adb/dhcpv6_ng/run/%s", filename);
+    }
+}
+
+static void apply_captive_portal_setting(const struct dhcp6_daemon_cfg *cfg, int want_disable) {
+    if (cfg->oneshot) return;
+    if (g_captive_applied == want_disable) return;
+    if (access("/system/bin/settings", X_OK) != 0) return;
+
+    char backup_path[300];
+    build_run_sibling_path(cfg, "captive_portal_mode.orig", backup_path, sizeof(backup_path));
+
+    if (want_disable) {
+        struct stat st;
+        if (stat(backup_path, &st) != 0) {
+            char cur[64];
+            const char *get_argv[] = {
+                "/system/bin/settings", "get", "global", "captive_portal_mode", NULL
+            };
+            run_cmd_capture(get_argv, cur, sizeof(cur));
+            FILE *bf = fopen(backup_path, "w");
+            if (bf) {
+                fprintf(bf, "%s\n", cur[0] ? cur : "null");
+                fclose(bf);
+            }
+        }
+        const char *put_argv[] = {
+            "/system/bin/settings", "put", "global", "captive_portal_mode", "0", NULL
+        };
+        run_cmd_capture(put_argv, NULL, 0);
+        g_captive_applied = 1;
+        log_msg(cfg, 0, "Disabled Android captive_portal_mode");
+    } else {
+        FILE *bf = fopen(backup_path, "r");
+        if (bf) {
+            char orig[64] = "";
+            if (fgets(orig, sizeof(orig), bf)) {
+                orig[strcspn(orig, "\r\n")] = '\0';
+            }
+            fclose(bf);
+            if (orig[0] && strcmp(orig, "null") != 0) {
+                const char *put_argv[] = {
+                    "/system/bin/settings", "put", "global", "captive_portal_mode", orig, NULL
+                };
+                run_cmd_capture(put_argv, NULL, 0);
+            } else {
+                const char *del_argv[] = {
+                    "/system/bin/settings", "delete", "global", "captive_portal_mode", NULL
+                };
+                run_cmd_capture(del_argv, NULL, 0);
+            }
+            unlink(backup_path);
+            log_msg(cfg, 0, "Restored Android captive_portal_mode (%s)",
+                    orig[0] ? orig : "null");
+        }
+        g_captive_applied = 0;
+    }
+}
+
+static int run_dns_helper(const struct dhcp6_daemon_cfg *cfg, const char *action,
+                          const char *iface, const char *dns_ip) {
+    if (!cfg->dns_script[0]) return -1;
+    if (access(cfg->dns_script, R_OK) != 0) return -1;
+
+    pid_t pid = fork();
+    if (pid == 0) {
+        sigset_t empty;
+        sigemptyset(&empty);
+        sigprocmask(SIG_SETMASK, &empty, NULL);
+        if (dns_ip && dns_ip[0]) {
+            execl("/system/bin/sh", "sh", cfg->dns_script, action, iface, dns_ip, (char *)NULL);
+            execl("/bin/sh", "sh", cfg->dns_script, action, iface, dns_ip, (char *)NULL);
+        } else {
+            execl("/system/bin/sh", "sh", cfg->dns_script, action, iface, (char *)NULL);
+            execl("/bin/sh", "sh", cfg->dns_script, action, iface, (char *)NULL);
+        }
+        _exit(127);
+    } else if (pid > 0) {
+        int status = 0;
+        if (wait_child_with_timeout(pid, -1, NULL, 0, 8000, &status) < 0) {
+            log_msg(cfg, 0, "Warning: DNS helper %s(%s) timed out", action, iface);
+            return -1;
+        }
+        if (WIFEXITED(status) && WEXITSTATUS(status) == 0) {
+            return 0;
+        }
+        if (WIFEXITED(status)) {
+            log_msg(cfg, 0, "DNS helper %s(%s) exited with status %d",
+                    action, iface, WEXITSTATUS(status));
+        }
+        return -1;
+    }
+    log_msg(cfg, 0, "Failed to fork DNS helper %s(%s): %s", action, iface, strerror(errno));
+    return -1;
+}
+
+static void sync_iface_dns_nat(const struct dhcp6_daemon_cfg *cfg, struct dhcp6_iface *ifp) {
+    int want_nat = 0;
+    struct in6_addr target_dns;
+    memset(&target_dns, 0, sizeof(target_dns));
+
+    int has_valid_lease = (ifp->state == STATE_BOUND ||
+                           ifp->state == STATE_RENEW ||
+                           ifp->state == STATE_REBIND) &&
+                          ifp->active_lease.has_addr &&
+                          !IN6_IS_ADDR_UNSPECIFIED(&ifp->active_lease.addr);
+
+    if (has_valid_lease && cfg->dns_mode != DNS_MODE_OFF) {
+        int found_dns = 0;
+        for (int i = 0; i < ifp->active_lease.dns_count; i++) {
+            if (!IN6_IS_ADDR_LINKLOCAL(&ifp->active_lease.dns[i]) &&
+                !IN6_IS_ADDR_UNSPECIFIED(&ifp->active_lease.dns[i])) {
+                target_dns = ifp->active_lease.dns[i];
+                found_dns = 1;
+                break;
+            }
+        }
+        if (found_dns) {
+            if (cfg->dns_mode == DNS_MODE_ALWAYS) {
+                want_nat = 1;
+            } else {
+                /* DNS_MODE_AUTO: enable NAT only when no IPv4 and no RA RDNSS */
+                want_nat = (!ifp->has_ipv4 && (!ifp->ra.received || !ifp->ra.has_rdnss)) ? 1 : 0;
+            }
+        }
+    }
+
+    if (want_nat) {
+        if (ifp->dns_nat_failed) return;
+        if (!ifp->dns_nat_active ||
+            memcmp(&ifp->active_dns_nat, &target_dns, sizeof(target_dns)) != 0) {
+            char dbuf[INET6_ADDRSTRLEN];
+            inet_ntop(AF_INET6, &target_dns, dbuf, sizeof(dbuf));
+            if (run_dns_helper(cfg, "apply", ifp->name, dbuf) == 0) {
+                ifp->dns_nat_active = 1;
+                ifp->dns_nat_failed = 0;
+                ifp->active_dns_nat = target_dns;
+            } else {
+                ifp->dns_nat_active = 0;
+                ifp->dns_nat_failed = 1;
+                memset(&ifp->active_dns_nat, 0, sizeof(ifp->active_dns_nat));
+            }
+            g_status_dirty = 1;
+        }
+    } else {
+        if (ifp->dns_nat_active) {
+            run_dns_helper(cfg, "clear", ifp->name, NULL);
+            ifp->dns_nat_active = 0;
+            memset(&ifp->active_dns_nat, 0, sizeof(ifp->active_dns_nat));
+            g_status_dirty = 1;
+        }
+        ifp->dns_nat_failed = 0;
+    }
+}
+
+static void recount_active_sockets(void) {
+    int cnt = 0;
+    for (int i = 0; i < g_iface_count; i++) {
+        if (g_ifaces[i].active && g_ifaces[i].sock_fd >= 0) cnt++;
+    }
+    g_meta.active_sockets = cnt;
+}
+
+static void close_iface_sock(struct dhcp6_iface *ifp) {
+    if (ifp->sock_fd >= 0) {
+        close(ifp->sock_fd);
+        ifp->sock_fd = -1;
+        recount_active_sockets();
+        g_status_dirty = 1;
+    }
+}
+
+static int ensure_iface_sock(struct dhcp6_iface *ifp) {
+    if (ifp->sock_fd >= 0) return 0;
+    if (!ifp->has_ll || ifp->ifindex <= 0) return -1;
+
+    int use_pkt = g_cfg.force_raw;
+    int fd = -1;
+    if (!use_pkt) {
+        fd = dhcp6_open_udp_socket(ifp->name, ifp->ifindex, &ifp->ll_addr);
+        if (fd < 0) {
+            if (errno == EADDRINUSE) {
+                log_msg(&g_cfg, 0,
+                        "%s: UDP 546 in use; switching to AF_PACKET bypass", ifp->name);
+            } else {
+                log_msg(&g_cfg, 0, "%s: UDP/546 open failed (%s); switching to AF_PACKET",
+                        ifp->name, strerror(errno));
+            }
+            use_pkt = 1;
+        }
+    }
+    if (use_pkt) {
+        if (ifp->arptype != 0 && ifp->arptype != ARPHRD_ETHER) {
+            log_msg(&g_cfg, 0,
+                    "%s: skipping AF_PACKET on non-Ethernet L2 (arptype=%u)",
+                    ifp->name, (unsigned int)ifp->arptype);
+            return -1;
+        }
+        fd = dhcp6_open_packet_socket(ifp->ifindex);
+        if (fd < 0) {
+            log_msg(&g_cfg, 0, "%s: failed to open AF_PACKET socket: %s",
+                    ifp->name, strerror(errno));
+            return -1;
+        }
+    }
+
+    ifp->sock_fd = fd;
+    ifp->use_packet = use_pkt;
+    recount_active_sockets();
+    g_status_dirty = 1;
+    return 0;
+}
+
+static void write_status_json_atomic(void) {
+    if (!g_cfg.status_file[0]) return;
+    g_meta.now_boot_ms = now_boot_ms();
+    g_meta.now_epoch = time(NULL);
+
+    size_t jcap = 65536;
+    char *jbuf = malloc(jcap);
+    if (!jbuf) return;
+
+    int len = dhcp6_format_status_json(jbuf, jcap, &g_meta, &g_cfg, g_ifaces, g_iface_count);
+    if (len > 0) {
+        char tmp[300];
+        snprintf(tmp, sizeof(tmp), "%s.tmp.%ld", g_cfg.status_file, (long)getpid());
+        FILE *fp = fopen(tmp, "w");
+        if (fp) {
+            size_t wr = fwrite(jbuf, 1, (size_t)len, fp);
+            int rc = fclose(fp);
+            if (wr == (size_t)len && rc == 0) {
+                chmod(tmp, 0644);
+                if (rename(tmp, g_cfg.status_file) != 0) unlink(tmp);
+            } else {
+                unlink(tmp);
+            }
+        }
+    }
+    free(jbuf);
+    g_status_dirty = 0;
+}
+
+static int is_role_managed(const struct dhcp6_daemon_cfg *cfg,
+                           const char *name, enum if_role role) {
+    if (cfg->iface_mode == IFACE_MODE_CUSTOM) {
+        if (!name || !name[0] || strcmp(name, "lo") == 0) return 0;
+        for (int i = 0; i < cfg->custom_iface_count; i++) {
+            if (strcmp(cfg->custom_ifaces[i], name) == 0) return 1;
+        }
         return 0;
     }
-    buf[offset] = (uint8_t)((code >> 8) & 0xFFU);
-    buf[offset + 1] = (uint8_t)(code & 0xFFU);
-    buf[offset + 2] = (uint8_t)((len >> 8) & 0xFFU);
-    buf[offset + 3] = (uint8_t)(len & 0xFFU);
-    if (len > 0 && data) {
-        memcpy(buf + offset + 4, data, len);
-    }
-    return offset + 4U + (size_t)len;
+    if (role == IF_ROLE_WLAN_STA) return 1;
+    if (role == IF_ROLE_ETHERNET && cfg->include_ethernet) return 1;
+    return 0;
 }
 
-size_t dhcp6_build_message(uint8_t *buf, size_t cap, uint8_t msg_type,
-                           const uint8_t xid[3], const uint8_t *client_duid,
-                           size_t client_duid_len, const uint8_t *server_duid,
-                           size_t server_duid_len, uint32_t iaid,
-                           const struct in6_addr *req_addr, uint16_t elapsed_cs) {
-    if (cap < 4) return 0;
-    buf[0] = msg_type;
-    buf[1] = xid[0];
-    buf[2] = xid[1];
-    buf[3] = xid[2];
-    size_t off = 4;
-
-    off = append_opt(buf, off, cap, OPT_CLIENTID, client_duid, (uint16_t)client_duid_len);
-    if (off == 0) return 0;
-
-    if (server_duid && server_duid_len > 0 &&
-        (msg_type == DHCP6_REQUEST || msg_type == DHCP6_RENEW || msg_type == DHCP6_RELEASE)) {
-        off = append_opt(buf, off, cap, OPT_SERVERID, server_duid, (uint16_t)server_duid_len);
-        if (off == 0) return 0;
+static int find_iface_idx(int ifindex) {
+    for (int i = 0; i < g_iface_count; i++) {
+        if (g_ifaces[i].active && g_ifaces[i].ifindex == ifindex) return i;
     }
-
-    /* Elapsed Time */
-    uint8_t et[2] = { (uint8_t)((elapsed_cs >> 8) & 0xFFU), (uint8_t)(elapsed_cs & 0xFFU) };
-    off = append_opt(buf, off, cap, OPT_ELAPSED_TIME, et, 2);
-    if (off == 0) return 0;
-
-    /* IA_NA (12-byte header + optional IAADDR 28 bytes) */
-    uint8_t ia_buf[40];
-    memset(ia_buf, 0, sizeof(ia_buf));
-    ia_buf[0] = (uint8_t)((iaid >> 24) & 0xFFU);
-    ia_buf[1] = (uint8_t)((iaid >> 16) & 0xFFU);
-    ia_buf[2] = (uint8_t)((iaid >> 8) & 0xFFU);
-    ia_buf[3] = (uint8_t)(iaid & 0xFFU);
-    uint16_t ia_len = 12;
-
-    if (req_addr && !IN6_IS_ADDR_UNSPECIFIED(req_addr)) {
-        uint8_t iaaddr[24];
-        memset(iaaddr, 0, sizeof(iaaddr));
-        memcpy(iaaddr, req_addr, 16);
-        /* preferred & valid lifetime left 0 as hint */
-        ia_buf[12] = 0; ia_buf[13] = OPT_IAADDR;
-        ia_buf[14] = 0; ia_buf[15] = 24;
-        memcpy(ia_buf + 16, iaaddr, 24);
-        ia_len = 40;
-    }
-    off = append_opt(buf, off, cap, OPT_IA_NA, ia_buf, ia_len);
-    if (off == 0) return 0;
-
-    if (msg_type != DHCP6_RELEASE) {
-        /* Request DNS Recursive Name Server (23) */
-        uint8_t oro[2] = { 0x00, OPT_DNS_SERVERS };
-        off = append_opt(buf, off, cap, OPT_ORO, oro, 2);
-        if (off == 0) return 0;
-    }
-
-    return off;
+    return -1;
 }
 
-int dhcp6_parse_message(const uint8_t *buf, size_t len, uint8_t *msg_type,
-                        uint8_t xid[3], const uint8_t *expected_client_duid,
-                        size_t expected_client_duid_len, uint32_t expected_iaid,
-                        struct dhcp6_lease *lease) {
-    if (len < 4) return -1;
-    *msg_type = buf[0];
-    xid[0] = buf[1];
-    xid[1] = buf[2];
-    xid[2] = buf[3];
+static int alloc_iface_slot(int ifindex, const char *name) {
+    int idx = find_iface_idx(ifindex);
+    if (idx >= 0) return idx;
+    for (int i = 0; i < g_iface_count; i++) {
+        if (!g_ifaces[i].active) {
+            memset(&g_ifaces[i], 0, sizeof(g_ifaces[i]));
+            memset(&g_ipv4[i], 0, sizeof(g_ipv4[i]));
+            g_ifaces[i].active = 1;
+            g_ifaces[i].ifindex = ifindex;
+            g_ifaces[i].sock_fd = -1;
+            snprintf(g_ifaces[i].name, IFNAMSIZ, "%s", name);
+            return i;
+        }
+    }
+    if (g_iface_count < MAX_IFACES) {
+        idx = g_iface_count++;
+        memset(&g_ifaces[idx], 0, sizeof(g_ifaces[idx]));
+        memset(&g_ipv4[idx], 0, sizeof(g_ipv4[idx]));
+        g_ifaces[idx].active = 1;
+        g_ifaces[idx].ifindex = ifindex;
+        g_ifaces[idx].sock_fd = -1;
+        snprintf(g_ifaces[idx].name, IFNAMSIZ, "%s", name);
+        return idx;
+    }
+    return -1;
+}
 
-    memset(lease, 0, sizeof(*lease));
-    int client_matched = (expected_client_duid == NULL);
+static void clear_active_lease_addr(struct dhcp6_iface *ifp) {
+    if (ifp->active_lease.has_addr && !IN6_IS_ADDR_UNSPECIFIED(&ifp->active_lease.addr)) {
+        char astr[INET6_ADDRSTRLEN];
+        inet_ntop(AF_INET6, &ifp->active_lease.addr, astr, sizeof(astr));
+        if (nl_addr_configure(ifp->ifindex, &ifp->active_lease.addr, 0, 0, 0) == 0) {
+            log_msg(&g_cfg, 0, "%s: removed %s/128", ifp->name, astr);
+        }
+    }
+    memset(&ifp->active_lease, 0, sizeof(ifp->active_lease));
+    ifp->bound_at_ms = 0;
+    ifp->acquired_epoch = 0;
+    ifp->infinite_lease = 0;
+    ifp->t1_ms = 0;
+    ifp->t2_ms = 0;
+    ifp->expire_ms = 0;
+    ifp->dns_nat_failed = 0;
+    sync_iface_dns_nat(&g_cfg, ifp);
+}
 
-    size_t off = 4;
-    while (off + 4 <= len) {
-        uint16_t code = (uint16_t)(((uint16_t)buf[off] << 8) | buf[off + 1]);
-        uint16_t olen = (uint16_t)(((uint16_t)buf[off + 2] << 8) | buf[off + 3]);
-        off += 4;
-        if (off + olen > len) return -2;
+static void format_hex_prefix(const uint8_t *data, size_t len, char *out, size_t cap) {
+    if (!out || cap == 0) return;
+    out[0] = '\0';
+    if (!data || len == 0) return;
 
-        const uint8_t *val = buf + off;
-        switch (code) {
-            case OPT_CLIENTID:
-                if (expected_client_duid && olen == expected_client_duid_len &&
-                    memcmp(val, expected_client_duid, olen) == 0) {
-                    client_matched = 1;
+    size_t show = (len > 96U) ? 96U : len;
+    size_t pos = 0;
+    for (size_t i = 0; i < show && pos + 3U < cap; i++) {
+        int n = snprintf(out + pos, cap - pos, "%02x", (unsigned int)data[i]);
+        if (n < 0 || (size_t)n >= cap - pos) break;
+        pos += (size_t)n;
+    }
+    if (len > show && pos + 4U <= cap) {
+        snprintf(out + pos, cap - pos, "...");
+    }
+}
+
+static void fmt_ip6_or_none(int has_addr, const struct in6_addr *addr, char *out, size_t cap) {
+    if (!out || cap == 0) return;
+    if (has_addr && addr && !IN6_IS_ADDR_UNSPECIFIED(addr) &&
+        inet_ntop(AF_INET6, addr, out, (socklen_t)cap)) {
+        return;
+    }
+    snprintf(out, cap, "none");
+}
+
+static void stop_iface_state(struct dhcp6_iface *ifp, int send_release) {
+    if (send_release &&
+        (ifp->state == STATE_BOUND || ifp->state == STATE_RENEW || ifp->state == STATE_REBIND) &&
+        ifp->active_lease.has_addr && !IN6_IS_ADDR_UNSPECIFIED(&ifp->active_lease.addr) &&
+        ifp->has_ll && (ifp->flags & IFF_UP) && (ifp->flags & IFF_LOWER_UP)) {
+        if (ensure_iface_sock(ifp) == 0) {
+            uint8_t pkt[512];
+            gen_xid(ifp->xid);
+            struct dhcp6_ia_hint hint;
+            memset(&hint, 0, sizeof(hint));
+            hint.addr = ifp->active_lease.addr;
+            hint.has_addr = 1;
+            size_t plen = dhcp6_build_message(pkt, sizeof(pkt), DHCP6_RELEASE, ifp->xid,
+                                              g_meta.client_duid, g_meta.client_duid_len,
+                                              ifp->active_lease.server_duid,
+                                              ifp->active_lease.server_duid_len,
+                                              ifp->iaid, &hint, 0, 0);
+            if (plen > 0) {
+                dhcp6_send_packet(ifp->sock_fd, ifp->use_packet, ifp->ifindex,
+                                  &ifp->ll_addr, pkt, plen);
+            }
+        }
+    }
+
+    close_iface_sock(ifp);
+    clear_active_lease_addr(ifp);
+
+    if (ifp->state != STATE_IDLE) {
+        ifp->state = STATE_IDLE;
+        g_status_dirty = 1;
+    }
+    ifp->have_offer = 0;
+    ifp->rs_sent = 0;
+    ifp->probe_attempts = 0;
+    ifp->req_retries = 0;
+    ifp->req_fail_count = 0;
+    ifp->probe_deadline_ms = 0;
+    ifp->next_tx_ms = 0;
+    ifp->offer_deadline_ms = 0;
+    ifp->android_table = 0;
+    ifp->default_route_ok = 0;
+    memset(&ifp->ra, 0, sizeof(ifp->ra));
+}
+
+static void enter_solicit(struct dhcp6_iface *ifp, uint64_t now, int m0_probe) {
+    if (ensure_iface_sock(ifp) != 0) {
+        ifp->state = STATE_DORMANT;
+        ifp->probe_deadline_ms = 0;
+        g_status_dirty = 1;
+        return;
+    }
+    ifp->state = STATE_SOLICIT;
+    ifp->have_offer = 0;
+    ifp->req_retries = 0;
+    gen_xid(ifp->xid);
+    ifp->state_start_ms = now;
+    ifp->next_tx_ms = now;
+    ifp->tx_backoff_ms = 1000ULL;
+    if (m0_probe) {
+        ifp->probe_attempts = 1;
+        ifp->probe_deadline_ms = now + 4000ULL;
+    } else {
+        ifp->probe_deadline_ms = 0;
+    }
+    g_status_dirty = 1;
+    log_msg(&g_cfg, 1, "%s: entering SOLICIT%s", ifp->name, m0_probe ? " (M=0 probe)" : "");
+}
+
+static void restart_solicit_after_failure(struct dhcp6_iface *ifp, uint64_t now) {
+    ifp->req_fail_count++;
+    enter_solicit(ifp, now, 0);
+    if (ifp->req_fail_count >= 3 && ifp->state == STATE_SOLICIT) {
+        uint32_t shift = (uint32_t)(ifp->req_fail_count - 3);
+        if (shift > 5U) shift = 5U;
+        uint64_t delay_ms = 2000ULL << shift;
+        if (delay_ms > 60000ULL) delay_ms = 60000ULL;
+        ifp->state_start_ms = now + delay_ms;
+        ifp->next_tx_ms = now + delay_ms;
+    }
+}
+
+static void enter_dormant(struct dhcp6_iface *ifp) {
+    close_iface_sock(ifp);
+    ifp->state = STATE_DORMANT;
+    ifp->have_offer = 0;
+    ifp->next_tx_ms = 0;
+    ifp->offer_deadline_ms = 0;
+    ifp->probe_deadline_ms = 0;
+    g_status_dirty = 1;
+    log_msg(&g_cfg, 1, "%s: entering DORMANT (zero polling/packets)", ifp->name);
+}
+
+static void enter_confirm(struct dhcp6_iface *ifp, uint64_t now) {
+    if (!ifp->active_lease.has_addr || IN6_IS_ADDR_UNSPECIFIED(&ifp->active_lease.addr)) {
+        return;
+    }
+    if (ensure_iface_sock(ifp) != 0) return;
+
+    ifp->state = STATE_CONFIRM;
+    ifp->confirm_retries = 0;
+    gen_xid(ifp->xid);
+    ifp->state_start_ms = now;
+    ifp->next_tx_ms = now;
+    ifp->tx_backoff_ms = 500ULL;
+    g_status_dirty = 1;
+    log_msg(&g_cfg, 0, "%s: link/SSID changed, confirming existing lease", ifp->name);
+}
+
+static void evaluate_iface_readiness(struct dhcp6_iface *ifp, uint64_t now) {
+    int ready = (ifp->active &&
+                 ifp->managed &&
+                 (ifp->flags & IFF_UP) &&
+                 (ifp->flags & IFF_LOWER_UP) &&
+                 ifp->has_ll);
+
+    if (!ready) {
+        if (ifp->state != STATE_IDLE || ifp->active_lease.has_addr) {
+            stop_iface_state(ifp, 0);
+        }
+        return;
+    }
+
+    if (ifp->state != STATE_IDLE) return;
+
+    if (ifp->android_table == 0) {
+        ifp->android_table = nl_find_android_table(ifp->name, ifp->ifindex);
+    }
+
+    if (!ifp->rs_sent && g_ra_fd >= 0) {
+        if (icmp6_send_rs(g_ra_fd, ifp->ifindex,
+                          (ifp->arptype == ARPHRD_ETHER) ? ifp->mac : NULL) < 0) {
+            log_msg(&g_cfg, 1, "%s: failed to send ICMPv6 RS: %s",
+                    ifp->name, strerror(errno));
+        }
+        ifp->rs_sent = 1;
+    }
+
+    if (ifp->ra.received) {
+        if (ifp->ra.m_flag) {
+            enter_solicit(ifp, now, 0);
+        } else if (g_cfg.probe_m0 == PROBE_M0_STRICT) {
+            enter_dormant(ifp);
+        } else {
+            enter_solicit(ifp, now, 1);
+        }
+    } else if (g_cfg.probe_m0 == PROBE_M0_STRICT) {
+        enter_dormant(ifp);
+    } else {
+        /* Wait briefly (1.2s) for RA before deciding whether to run quick M=0 probe */
+        ifp->state = STATE_DORMANT;
+        ifp->probe_attempts = 0;
+        ifp->probe_deadline_ms = now + 1200ULL;
+        g_status_dirty = 1;
+        log_msg(&g_cfg, 1, "%s: awaiting Router Advertisement (1.2s)", ifp->name);
+    }
+}
+
+static void sync_routes_for_iface(struct dhcp6_iface *ifp) {
+    if (!g_cfg.sync_android_route || ifp->ifindex <= 0) return;
+    if (ifp->android_table == 0) {
+        ifp->android_table = nl_find_android_table(ifp->name, ifp->ifindex);
+    }
+    if (ifp->android_table > 0) {
+        int prev_ok = ifp->default_route_ok;
+        const struct in6_addr *gw = ifp->ra.received ? &ifp->ra.router_ll : NULL;
+        int rc = nl_check_and_sync_default_route(ifp->ifindex, ifp->android_table,
+                                                 gw, &ifp->default_route_ok);
+        if (rc > 0) {
+            log_msg(&g_cfg, 0, "%s: added IPv6 default route to Android table %d",
+                    ifp->name, ifp->android_table);
+            g_status_dirty = 1;
+        } else if (prev_ok != ifp->default_route_ok) {
+            g_status_dirty = 1;
+        }
+    }
+}
+
+static void apply_bound_lease(struct dhcp6_iface *ifp, struct dhcp6_lease *parsed,
+                              const char *ev_name, uint64_t now) {
+    uint32_t plft, vlft, t1, t2;
+    dhcp6_compute_timers(parsed->plft, parsed->vlft, parsed->t1, parsed->t2,
+                         &plft, &vlft, &t1, &t2);
+    parsed->plft = plft;
+    parsed->vlft = vlft;
+    parsed->t1 = t1;
+    parsed->t2 = t2;
+
+    if (ifp->active_lease.has_addr &&
+        !IN6_IS_ADDR_UNSPECIFIED(&ifp->active_lease.addr) &&
+        memcmp(&ifp->active_lease.addr, &parsed->addr, sizeof(struct in6_addr)) != 0) {
+        char old_s[INET6_ADDRSTRLEN];
+        inet_ntop(AF_INET6, &ifp->active_lease.addr, old_s, sizeof(old_s));
+        nl_addr_configure(ifp->ifindex, &ifp->active_lease.addr, 0, 0, 0);
+        log_msg(&g_cfg, 0, "%s: removed previous %s/128", ifp->name, old_s);
+    } else if (parsed->has_revoked_addr &&
+               memcmp(&parsed->revoked_addr, &parsed->addr, sizeof(struct in6_addr)) != 0) {
+        nl_addr_configure(ifp->ifindex, &parsed->revoked_addr, 0, 0, 0);
+    }
+
+    if (nl_addr_configure(ifp->ifindex, &parsed->addr, plft, vlft, 1) != 0) {
+        log_msg(&g_cfg, 0, "%s: failed to configure IPv6 /128 via netlink: %s",
+                ifp->name, strerror(errno));
+    }
+
+    ifp->active_lease = *parsed;
+    ifp->bound_at_ms = now;
+    ifp->acquired_epoch = time(NULL);
+    ifp->infinite_lease = (vlft == DHCP6_INFINITY);
+    if (!ifp->infinite_lease) {
+        ifp->t1_ms = now + (uint64_t)t1 * 1000ULL;
+        ifp->t2_ms = now + (uint64_t)t2 * 1000ULL;
+        ifp->expire_ms = now + (uint64_t)vlft * 1000ULL;
+    } else {
+        ifp->t1_ms = 0;
+        ifp->t2_ms = 0;
+        ifp->expire_ms = 0;
+    }
+    ifp->state = STATE_BOUND;
+    ifp->have_offer = 0;
+    ifp->req_fail_count = 0;
+    ifp->probe_deadline_ms = 0;
+    ifp->next_tx_ms = 0;
+    ifp->offer_deadline_ms = 0;
+
+    /* Close DHCPv6 socket while BOUND to save power & eliminate BPF overhead */
+    close_iface_sock(ifp);
+
+    char astr[INET6_ADDRSTRLEN];
+    inet_ntop(AF_INET6, &ifp->active_lease.addr, astr, sizeof(astr));
+    log_msg(&g_cfg, 0, "%s: Lease %s: %s (plft=%us, vlft=%us, t1=%us, t2=%us%s)",
+            ifp->name, ev_name, astr, plft, vlft, t1, t2,
+            parsed->rapid_commit ? ", rapid-commit" : "");
+
+    sync_routes_for_iface(ifp);
+    ifp->dns_nat_failed = 0;
+    sync_iface_dns_nat(&g_cfg, ifp);
+    g_status_dirty = 1;
+}
+
+static void handle_rt_newlink(const struct nlmsghdr *hdr, const uint8_t *msg_bytes,
+                              uint64_t now) {
+    if (hdr->nlmsg_len < NLMSG_LENGTH(sizeof(struct ifinfomsg))) return;
+    struct ifinfomsg ifi;
+    memcpy(&ifi, msg_bytes + NLMSG_HDRLEN, sizeof(ifi));
+
+    char ifname[IFNAMSIZ] = "";
+    uint8_t mac[6] = {0};
+    int have_mac = 0;
+
+    size_t attr_off = NLMSG_ALIGN(NLMSG_HDRLEN + sizeof(struct ifinfomsg));
+    size_t attr_rem = (hdr->nlmsg_len > attr_off) ? (hdr->nlmsg_len - attr_off) : 0;
+    const uint8_t *aptr = msg_bytes + attr_off;
+
+    while (attr_rem >= sizeof(struct rtattr)) {
+        struct rtattr rta;
+        memcpy(&rta, aptr, sizeof(rta));
+        if (rta.rta_len < sizeof(struct rtattr) || rta.rta_len > attr_rem) break;
+        size_t pay_len = rta.rta_len - RTA_LENGTH(0);
+        const uint8_t *pay = aptr + RTA_LENGTH(0);
+
+        if (rta.rta_type == IFLA_IFNAME && pay_len > 0) {
+            size_t cpy = (pay_len < sizeof(ifname)) ? pay_len : (sizeof(ifname) - 1);
+            memcpy(ifname, pay, cpy);
+            ifname[cpy] = '\0';
+        } else if (rta.rta_type == IFLA_ADDRESS && pay_len >= 6) {
+            memcpy(mac, pay, 6);
+            have_mac = 1;
+        }
+
+        size_t astep = RTA_ALIGN(rta.rta_len);
+        if (astep > attr_rem) break;
+        aptr += astep;
+        attr_rem -= astep;
+    }
+
+    if (hdr->nlmsg_type == RTM_DELLINK) {
+        int idx = find_iface_idx(ifi.ifi_index);
+        if (idx >= 0) {
+            stop_iface_state(&g_ifaces[idx], 0);
+            g_ifaces[idx].active = 0;
+            g_status_dirty = 1;
+        }
+        return;
+    }
+
+    if (!ifname[0]) {
+        if_indextoname((unsigned int)ifi.ifi_index, ifname);
+    }
+    if (!ifname[0]) return;
+
+    int existing_idx = find_iface_idx(ifi.ifi_index);
+
+    unsigned short sys_arptype = ifi.ifi_type;
+    int has_wireless = 0;
+    sysfs_read_iface_meta(ifname, &sys_arptype, &has_wireless);
+
+    enum if_role prelim_role = dhcp6_classify_iface_role(ifname, sys_arptype, ifi.ifi_flags,
+                                                         has_wireless, 0);
+    int nl80211_iftype = (existing_idx >= 0) ? g_ifaces[existing_idx].nl80211_iftype : 0;
+    char new_ssid[MAX_SSID_LEN] = "";
+    int nl80211_ok = 0;
+    if (has_wireless || prelim_role == IF_ROLE_WLAN_STA ||
+        prelim_role == IF_ROLE_WLAN_AP || prelim_role == IF_ROLE_WLAN_P2P ||
+        prelim_role == IF_ROLE_ETHERNET) {
+        int queried_iftype = 0;
+        if (nl80211_query_iface(ifi.ifi_index, &queried_iftype,
+                                new_ssid, sizeof(new_ssid)) == 0) {
+            nl80211_ok = 1;
+            nl80211_iftype = queried_iftype;
+        }
+    }
+
+    enum if_role new_role = dhcp6_classify_iface_role(ifname, sys_arptype, ifi.ifi_flags,
+                                                      has_wireless, nl80211_iftype);
+    int new_managed = is_role_managed(&g_cfg, ifname, new_role);
+
+    if (new_role == IF_ROLE_IGNORED && !new_managed) {
+        if (existing_idx >= 0) {
+            stop_iface_state(&g_ifaces[existing_idx], 0);
+            g_ifaces[existing_idx].active = 0;
+            g_status_dirty = 1;
+        }
+        return;
+    }
+
+    int idx = (existing_idx >= 0) ? existing_idx : alloc_iface_slot(ifi.ifi_index, ifname);
+    if (idx < 0) {
+        log_msg(&g_cfg, 0, "Warning: interface table full (MAX_IFACES=%d), ignoring %s (ifindex=%d)",
+                MAX_IFACES, ifname, ifi.ifi_index);
+        return;
+    }
+
+    struct dhcp6_iface *ifp = &g_ifaces[idx];
+    if (g_resync_in_progress) g_resync_seen_link[idx] = 1;
+    snprintf(ifp->name, IFNAMSIZ, "%s", ifname);
+    ifp->flags = ifi.ifi_flags;
+    if (have_mac) memcpy(ifp->mac, mac, 6);
+    ifp->arptype = sys_arptype;
+    ifp->has_wireless = has_wireless;
+    if (nl80211_ok) {
+        ifp->nl80211_iftype = nl80211_iftype;
+    }
+
+    if (existing_idx < 0 || ifp->role != new_role || ifp->managed != new_managed) {
+        ifp->role = new_role;
+        ifp->managed = new_managed;
+        log_msg(&g_cfg, new_managed ? 0 : 1,
+                "%s: classified role=%s managed=%d (ifindex=%d arptype=%u nl80211=%d)",
+                ifp->name, dhcp6_role_str(new_role), new_managed,
+                ifp->ifindex, (unsigned int)ifp->arptype, ifp->nl80211_iftype);
+        g_status_dirty = 1;
+    }
+
+    uint32_t new_iaid = ((uint32_t)ifp->mac[2] << 24) | ((uint32_t)ifp->mac[3] << 16) |
+                        ((uint32_t)ifp->mac[4] << 8) | (uint32_t)ifp->mac[5];
+    if (new_iaid == 0) new_iaid = (uint32_t)ifp->ifindex;
+    ifp->iaid = new_iaid;
+
+    int ssid_changed = 0;
+    if (!(ifp->flags & IFF_LOWER_UP)) {
+        if (ifp->ssid[0] != '\0') {
+            ifp->ssid[0] = '\0';
+            g_status_dirty = 1;
+        }
+    } else if (nl80211_ok && new_ssid[0] != '\0') {
+        if (ifp->ssid[0] != '\0' && strcmp(new_ssid, ifp->ssid) != 0) {
+            ssid_changed = 1;
+        }
+        if (strcmp(ifp->ssid, new_ssid) != 0) {
+            snprintf(ifp->ssid, sizeof(ifp->ssid), "%s", new_ssid);
+            g_status_dirty = 1;
+        }
+    }
+
+    if (ssid_changed &&
+        (ifp->state == STATE_BOUND || ifp->state == STATE_RENEW || ifp->state == STATE_REBIND)) {
+        enter_confirm(ifp, now);
+    }
+
+    evaluate_iface_readiness(ifp, now);
+}
+
+static void handle_rt_addr(const struct nlmsghdr *hdr, const uint8_t *msg_bytes,
+                           uint64_t now) {
+    if (hdr->nlmsg_len < NLMSG_LENGTH(sizeof(struct ifaddrmsg))) return;
+    struct ifaddrmsg ifa;
+    memcpy(&ifa, msg_bytes + NLMSG_HDRLEN, sizeof(ifa));
+
+    int idx = find_iface_idx((int)ifa.ifa_index);
+    if (idx < 0) return;
+    struct dhcp6_iface *ifp = &g_ifaces[idx];
+
+    uint32_t flags32 = ifa.ifa_flags;
+    struct in6_addr addr6;
+    uint32_t addr4 = 0;
+    int has_addr = 0;
+
+    size_t attr_off = NLMSG_ALIGN(NLMSG_HDRLEN + sizeof(struct ifaddrmsg));
+    size_t attr_rem = (hdr->nlmsg_len > attr_off) ? (hdr->nlmsg_len - attr_off) : 0;
+    const uint8_t *aptr = msg_bytes + attr_off;
+
+    while (attr_rem >= sizeof(struct rtattr)) {
+        struct rtattr rta;
+        memcpy(&rta, aptr, sizeof(rta));
+        if (rta.rta_len < sizeof(struct rtattr) || rta.rta_len > attr_rem) break;
+        size_t pay_len = rta.rta_len - RTA_LENGTH(0);
+        const uint8_t *pay = aptr + RTA_LENGTH(0);
+
+        if (rta.rta_type == IFA_LOCAL || rta.rta_type == IFA_ADDRESS) {
+            if (ifa.ifa_family == AF_INET6 && pay_len >= sizeof(struct in6_addr)) {
+                if (rta.rta_type == IFA_LOCAL || !has_addr) {
+                    memcpy(&addr6, pay, sizeof(addr6));
+                    has_addr = 1;
                 }
-                break;
-            case OPT_SERVERID:
-                if (olen > 0 && olen <= MAX_DUID_LEN) {
-                    memcpy(lease->server_duid, val, olen);
-                    lease->server_duid_len = olen;
+            } else if (ifa.ifa_family == AF_INET && pay_len >= sizeof(uint32_t)) {
+                if (rta.rta_type == IFA_LOCAL || !has_addr) {
+                    memcpy(&addr4, pay, sizeof(addr4));
+                    has_addr = 1;
                 }
-                break;
-            case OPT_PREFERENCE:
-                if (olen >= 1) lease->preference = val[0];
-                break;
-            case OPT_STATUS_CODE:
-                if (olen >= 2) {
-                    uint16_t st = (uint16_t)(((uint16_t)val[0] << 8) | val[1]);
-                    if (st != 0) lease->status_code = st;
+            }
+        } else if (rta.rta_type == IFA_FLAGS && pay_len >= sizeof(uint32_t)) {
+            memcpy(&flags32, pay, sizeof(flags32));
+        }
+
+        size_t astep = RTA_ALIGN(rta.rta_len);
+        if (astep > attr_rem) break;
+        aptr += astep;
+        attr_rem -= astep;
+    }
+
+    if (!has_addr) return;
+    int is_new = (hdr->nlmsg_type == RTM_NEWADDR);
+
+    if (ifa.ifa_family == AF_INET) {
+        if (ifa.ifa_scope == RT_SCOPE_HOST || ifa.ifa_scope == RT_SCOPE_LINK) return;
+        struct iface_ipv4_track *tr = &g_ipv4[idx];
+        int prev_has = ifp->has_ipv4;
+
+        if (is_new) {
+            int exists = 0;
+            for (int i = 0; i < tr->count; i++) {
+                if (tr->addrs[i] == addr4) { exists = 1; break; }
+            }
+            if (!exists && tr->count < MAX_IPV4_TRACKED) {
+                tr->addrs[tr->count++] = addr4;
+            }
+        } else {
+            for (int i = 0; i < tr->count; i++) {
+                if (tr->addrs[i] == addr4) {
+                    tr->addrs[i] = tr->addrs[--tr->count];
+                    break;
                 }
+            }
+        }
+        ifp->has_ipv4 = (tr->count > 0) ? 1 : 0;
+        if (prev_has != ifp->has_ipv4) {
+            sync_iface_dns_nat(&g_cfg, ifp);
+            g_status_dirty = 1;
+        }
+        return;
+    }
+
+    if (ifa.ifa_family != AF_INET6) return;
+
+    if (IN6_IS_ADDR_LINKLOCAL(&addr6)) {
+        int ready_ll = is_new && ((flags32 & (IFA_F_TENTATIVE | IFA_F_DADFAILED)) == 0);
+        if (ready_ll) {
+            if (g_resync_in_progress) g_resync_seen_ll[idx] = 1;
+            int ll_changed = (ifp->has_ll &&
+                              memcmp(&ifp->ll_addr, &addr6, sizeof(addr6)) != 0);
+            ifp->has_ll = 1;
+            ifp->ll_addr = addr6;
+            if (ll_changed && ifp->state != STATE_IDLE) {
+                log_msg(&g_cfg, 0, "%s: link-local address changed, resetting state", ifp->name);
+                stop_iface_state(ifp, 0);
+            }
+            evaluate_iface_readiness(ifp, now);
+            g_status_dirty = 1;
+        } else if (!is_new && ifp->has_ll &&
+                   memcmp(&ifp->ll_addr, &addr6, sizeof(addr6)) == 0) {
+            ifp->has_ll = 0;
+            memset(&ifp->ll_addr, 0, sizeof(ifp->ll_addr));
+            stop_iface_state(ifp, 0);
+            g_status_dirty = 1;
+        }
+        return;
+    }
+
+    if (IN6_IS_ADDR_MULTICAST(&addr6) || IN6_IS_ADDR_LOOPBACK(&addr6) ||
+        IN6_IS_ADDR_UNSPECIFIED(&addr6)) {
+        return;
+    }
+
+    /* Monitor our own leased /128 for DAD failure or external removal */
+    if (ifp->active_lease.has_addr &&
+        memcmp(&addr6, &ifp->active_lease.addr, sizeof(addr6)) == 0) {
+        if (is_new && (flags32 & IFA_F_DADFAILED)) {
+            char astr[INET6_ADDRSTRLEN];
+            inet_ntop(AF_INET6, &addr6, astr, sizeof(astr));
+            log_msg(&g_cfg, 0, "%s: DAD failed for leased %s/128, sending DECLINE and restarting SOLICIT",
+                    ifp->name, astr);
+            if (ifp->active_lease.server_duid_len > 0 && ensure_iface_sock(ifp) == 0) {
+                uint8_t dpkt[512];
+                gen_xid(ifp->xid);
+                struct dhcp6_ia_hint hint;
+                memset(&hint, 0, sizeof(hint));
+                hint.addr = ifp->active_lease.addr;
+                hint.has_addr = 1;
+                size_t dlen = dhcp6_build_message(dpkt, sizeof(dpkt), DHCP6_DECLINE, ifp->xid,
+                                                  g_meta.client_duid, g_meta.client_duid_len,
+                                                  ifp->active_lease.server_duid,
+                                                  ifp->active_lease.server_duid_len,
+                                                  ifp->iaid, &hint, 0, 0);
+                if (dlen > 0) {
+                    dhcp6_send_packet(ifp->sock_fd, ifp->use_packet, ifp->ifindex,
+                                      &ifp->ll_addr, dpkt, dlen);
+                }
+            }
+            clear_active_lease_addr(ifp);
+            if (ifp->managed && (ifp->flags & IFF_UP) &&
+                (ifp->flags & IFF_LOWER_UP) && ifp->has_ll) {
+                enter_solicit(ifp, now, 0);
+                ifp->next_tx_ms = now + 500ULL;
+            } else {
+                stop_iface_state(ifp, 0);
+            }
+        } else if (!is_new &&
+                   (ifp->state == STATE_BOUND || ifp->state == STATE_RENEW ||
+                    ifp->state == STATE_REBIND)) {
+            char astr[INET6_ADDRSTRLEN];
+            inet_ntop(AF_INET6, &addr6, astr, sizeof(astr));
+            log_msg(&g_cfg, 0, "%s: leased %s/128 removed externally, restarting SOLICIT",
+                    ifp->name, astr);
+            memset(&ifp->active_lease, 0, sizeof(ifp->active_lease));
+            ifp->bound_at_ms = 0;
+            ifp->acquired_epoch = 0;
+            ifp->infinite_lease = 0;
+            ifp->t1_ms = 0;
+            ifp->t2_ms = 0;
+            ifp->expire_ms = 0;
+            ifp->dns_nat_failed = 0;
+            sync_iface_dns_nat(&g_cfg, ifp);
+            if (ifp->managed && (ifp->flags & IFF_UP) &&
+                (ifp->flags & IFF_LOWER_UP) && ifp->has_ll) {
+                enter_solicit(ifp, now, 0);
+                ifp->next_tx_ms = now + 500ULL;
+            } else {
+                stop_iface_state(ifp, 0);
+            }
+        }
+        return;
+    }
+
+    if (ifa.ifa_prefixlen == 128) {
+        return;
+    }
+
+    if (is_new && (flags32 & (IFA_F_TENTATIVE | IFA_F_DADFAILED)) == 0) {
+        int exists = 0;
+        for (int i = 0; i < ifp->slaac_count; i++) {
+            if (memcmp(&ifp->slaac_addrs[i], &addr6, sizeof(addr6)) == 0) {
+                if (ifp->slaac_prefixlen[i] != ifa.ifa_prefixlen) {
+                    ifp->slaac_prefixlen[i] = ifa.ifa_prefixlen;
+                    g_status_dirty = 1;
+                }
+                exists = 1;
                 break;
-            case OPT_IA_NA:
-                if (olen < 12) return -2;
-                {
-                    uint32_t iaid = ((uint32_t)val[0] << 24) | ((uint32_t)val[1] << 16) |
-                                    ((uint32_t)val[2] << 8) | (uint32_t)val[3];
-                    if (expected_iaid != 0 && iaid != expected_iaid) {
-                        break;
+            }
+        }
+        if (!exists && ifp->slaac_count < MAX_SLAAC_ADDRS) {
+            ifp->slaac_addrs[ifp->slaac_count] = addr6;
+            ifp->slaac_prefixlen[ifp->slaac_count] = ifa.ifa_prefixlen;
+            ifp->slaac_count++;
+            g_status_dirty = 1;
+        }
+    } else if (!is_new) {
+        for (int i = 0; i < ifp->slaac_count; i++) {
+            if (memcmp(&ifp->slaac_addrs[i], &addr6, sizeof(addr6)) == 0) {
+                int last = --ifp->slaac_count;
+                ifp->slaac_addrs[i] = ifp->slaac_addrs[last];
+                ifp->slaac_prefixlen[i] = ifp->slaac_prefixlen[last];
+                g_status_dirty = 1;
+                break;
+            }
+        }
+    }
+}
+
+static void handle_rt_route(const struct nlmsghdr *hdr, const uint8_t *msg_bytes) {
+    if (hdr->nlmsg_len < NLMSG_LENGTH(sizeof(struct rtmsg))) return;
+    struct rtmsg rtm;
+    memcpy(&rtm, msg_bytes + NLMSG_HDRLEN, sizeof(rtm));
+    if (rtm.rtm_family != AF_INET6 || rtm.rtm_dst_len != 0) return;
+
+    int oif = 0;
+    size_t attr_off = NLMSG_ALIGN(NLMSG_HDRLEN + sizeof(struct rtmsg));
+    size_t attr_rem = (hdr->nlmsg_len > attr_off) ? (hdr->nlmsg_len - attr_off) : 0;
+    const uint8_t *aptr = msg_bytes + attr_off;
+
+    while (attr_rem >= sizeof(struct rtattr)) {
+        struct rtattr rta;
+        memcpy(&rta, aptr, sizeof(rta));
+        if (rta.rta_len < sizeof(struct rtattr) || rta.rta_len > attr_rem) break;
+        if (rta.rta_type == RTA_OIF && rta.rta_len >= RTA_LENGTH(sizeof(uint32_t))) {
+            uint32_t v = 0;
+            memcpy(&v, aptr + RTA_LENGTH(0), sizeof(v));
+            oif = (int)v;
+            break;
+        }
+        size_t astep = RTA_ALIGN(rta.rta_len);
+        if (astep > attr_rem) break;
+        aptr += astep;
+        attr_rem -= astep;
+    }
+
+    if (oif <= 0) return;
+    int idx = find_iface_idx(oif);
+    if (idx < 0) return;
+    struct dhcp6_iface *ifp = &g_ifaces[idx];
+    if (ifp->state == STATE_BOUND) {
+        if (hdr->nlmsg_type == RTM_DELROUTE) {
+            ifp->default_route_ok = 0;
+            sync_routes_for_iface(ifp);
+        } else if (hdr->nlmsg_type == RTM_NEWROUTE && !ifp->default_route_ok) {
+            sync_routes_for_iface(ifp);
+        }
+    }
+}
+
+static void drain_rt_netlink(int wait_initial_dump) {
+    uint8_t buf[32768];
+    int keep_reading = 1;
+
+    while (keep_reading) {
+        if (wait_initial_dump) {
+            struct pollfd pfd = { .fd = g_rt_nl_fd, .events = POLLIN };
+            int pr = poll(&pfd, 1, 500);
+            if (pr < 0 && errno == EINTR) continue;
+            if (pr <= 0) break;
+        }
+
+        ssize_t n = recv(g_rt_nl_fd, buf, sizeof(buf), 0);
+        if (n < 0) {
+            if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+            if (errno == EINTR) continue;
+            if (errno == ENOBUFS) {
+                log_msg(&g_cfg, 0, "NETLINK_ROUTE buffer overflow (ENOBUFS); scheduling resync");
+                g_nl_resync_needed = 1;
+                break;
+            }
+            break;
+        }
+        if (n == 0) break;
+
+        uint64_t now = now_boot_ms();
+        size_t rem = (size_t)n;
+        const uint8_t *cur = buf;
+        int saw_done = 0;
+
+        while (rem >= sizeof(struct nlmsghdr)) {
+            struct nlmsghdr hdr;
+            memcpy(&hdr, cur, sizeof(hdr));
+            if (hdr.nlmsg_len < sizeof(struct nlmsghdr) || hdr.nlmsg_len > rem) break;
+
+            if (hdr.nlmsg_type == NLMSG_DONE || hdr.nlmsg_type == NLMSG_ERROR) {
+                saw_done = 1;
+            } else if (hdr.nlmsg_type == RTM_NEWLINK || hdr.nlmsg_type == RTM_DELLINK) {
+                handle_rt_newlink(&hdr, cur, now);
+            } else if (hdr.nlmsg_type == RTM_NEWADDR || hdr.nlmsg_type == RTM_DELADDR) {
+                handle_rt_addr(&hdr, cur, now);
+            } else if (hdr.nlmsg_type == RTM_NEWROUTE || hdr.nlmsg_type == RTM_DELROUTE) {
+                handle_rt_route(&hdr, cur);
+            }
+
+            size_t step = NLMSG_ALIGN(hdr.nlmsg_len);
+            if (step > rem) break;
+            cur += step;
+            rem -= step;
+        }
+
+        if (wait_initial_dump && saw_done) break;
+    }
+}
+
+static void perform_nl_resync(void) {
+    g_nl_resync_needed = 0;
+    g_resync_in_progress = 1;
+    memset(g_resync_seen_link, 0, sizeof(g_resync_seen_link));
+    memset(g_resync_seen_ll, 0, sizeof(g_resync_seen_ll));
+
+    for (int i = 0; i < g_iface_count; i++) {
+        if (!g_ifaces[i].active) continue;
+        g_ipv4[i].count = 0;
+        g_ifaces[i].has_ipv4 = 0;
+        g_ifaces[i].slaac_count = 0;
+    }
+
+    if (nl_send_dump(g_rt_nl_fd, RTM_GETLINK, AF_UNSPEC) == 0) drain_rt_netlink(1);
+    if (nl_send_dump(g_rt_nl_fd, RTM_GETADDR, AF_INET) == 0) drain_rt_netlink(1);
+    if (nl_send_dump(g_rt_nl_fd, RTM_GETADDR, AF_INET6) == 0) drain_rt_netlink(1);
+
+    g_resync_in_progress = 0;
+
+    if (!g_nl_resync_needed) {
+        for (int i = 0; i < g_iface_count; i++) {
+            if (!g_ifaces[i].active) continue;
+            if (!g_resync_seen_link[i]) {
+                stop_iface_state(&g_ifaces[i], 0);
+                g_ifaces[i].active = 0;
+            } else if (g_ifaces[i].has_ll && !g_resync_seen_ll[i]) {
+                g_ifaces[i].has_ll = 0;
+                memset(&g_ifaces[i].ll_addr, 0, sizeof(g_ifaces[i].ll_addr));
+                stop_iface_state(&g_ifaces[i], 0);
+            }
+        }
+    }
+    g_status_dirty = 1;
+}
+
+static void drain_ra_socket(void) {
+    for (;;) {
+        int ifindex = 0;
+        struct dhcp6_ra_info ra;
+        int rc = icmp6_recv_ra(g_ra_fd, &ifindex, &ra);
+        if (rc < 0) {
+            if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (rc == 0) continue;
+
+        int idx = find_iface_idx(ifindex);
+        if (idx < 0) continue;
+        struct dhcp6_iface *ifp = &g_ifaces[idx];
+
+        uint64_t now = now_boot_ms();
+        ra.last_seen_epoch = time(NULL);
+        ra.last_seen_ms = now;
+
+        int router_changed = (ifp->ra.received &&
+                              memcmp(&ifp->ra.router_ll, &ra.router_ll,
+                                     sizeof(struct in6_addr)) != 0);
+        ifp->ra = ra;
+        ifp->stats.ra_received++;
+        g_status_dirty = 1;
+
+        log_msg(&g_cfg, 1, "%s: RA received (M=%d O=%d A=%d RDNSS=%d lft=%u)",
+                ifp->name, ra.m_flag, ra.o_flag, ra.a_flag, ra.has_rdnss,
+                (unsigned int)ra.router_lifetime);
+
+        if (!ifp->managed || !ifp->has_ll ||
+            !(ifp->flags & IFF_UP) || !(ifp->flags & IFF_LOWER_UP)) {
+            continue;
+        }
+
+        if (router_changed &&
+            (ifp->state == STATE_BOUND || ifp->state == STATE_RENEW || ifp->state == STATE_REBIND)) {
+            enter_confirm(ifp, now);
+        } else if (ifp->state == STATE_DORMANT) {
+            if (ra.m_flag) {
+                enter_solicit(ifp, now, 0);
+            } else if (g_cfg.probe_m0 == PROBE_M0_STRICT) {
+                ifp->probe_deadline_ms = 0;
+            }
+        } else if (ifp->state == STATE_SOLICIT && ra.m_flag && ifp->probe_deadline_ms > 0) {
+            /* Network turned out to have M=1 after all */
+            ifp->probe_deadline_ms = 0;
+        } else if (ifp->state == STATE_BOUND) {
+            sync_routes_for_iface(ifp);
+            sync_iface_dns_nat(&g_cfg, ifp);
+        }
+    }
+}
+
+static void handle_dhcp6_rx(struct dhcp6_iface *ifp) {
+    for (;;) {
+        uint8_t rbuf[MAX_PKT_SIZE];
+        ssize_t rlen = dhcp6_recv_packet(ifp->sock_fd, ifp->use_packet,
+                                         &ifp->ll_addr, rbuf, sizeof(rbuf));
+        if (rlen < 0) break;
+        if (rlen == 0) continue;
+
+        uint8_t rtype = 0;
+        uint8_t rxid[3];
+        struct dhcp6_lease parsed;
+        if (dhcp6_parse_message(rbuf, (size_t)rlen, &rtype, rxid,
+                                g_meta.client_duid, g_meta.client_duid_len,
+                                ifp->iaid, &parsed) != 0) {
+            continue;
+        }
+        if (memcmp(rxid, ifp->xid, 3) != 0) continue;
+
+        uint64_t now = now_boot_ms();
+
+        if (rtype == DHCP6_ADVERTISE) ifp->stats.rx_advertise++;
+        else if (rtype == DHCP6_REPLY) ifp->stats.rx_reply++;
+
+        if (ifp->state == STATE_CONFIRM && rtype == DHCP6_REPLY) {
+            if (parsed.server_duid_len == 0 || !parsed.has_status_code) {
+                continue;
+            }
+            if (parsed.status_code == STATUS_SUCCESS) {
+                log_msg(&g_cfg, 0, "%s: CONFIRM succeeded, keeping lease", ifp->name);
+                if (!ifp->infinite_lease && now >= ifp->t1_ms) {
+                    ifp->state = STATE_RENEW;
+                    gen_xid(ifp->xid);
+                    ifp->state_start_ms = now;
+                    ifp->next_tx_ms = now;
+                    ifp->tx_backoff_ms = 2000ULL;
+                } else {
+                    ifp->state = STATE_BOUND;
+                    close_iface_sock(ifp);
+                }
+                g_status_dirty = 1;
+                return;
+            } else {
+                log_msg(&g_cfg, 0, "%s: CONFIRM rejected (status=%u), restarting SOLICIT",
+                        ifp->name, (unsigned int)parsed.status_code);
+                clear_active_lease_addr(ifp);
+                enter_solicit(ifp, now, 0);
+                return;
+            }
+        }
+
+        if ((ifp->state == STATE_RENEW || ifp->state == STATE_REBIND) &&
+            rtype == DHCP6_REPLY && parsed.status_code == STATUS_NO_BINDING) {
+            log_msg(&g_cfg, 0, "%s: server returned NoBinding, restarting SOLICIT", ifp->name);
+            clear_active_lease_addr(ifp);
+            enter_solicit(ifp, now, 0);
+            return;
+        }
+
+        if (ifp->state == STATE_SOLICIT && rtype == DHCP6_REPLY &&
+            parsed.rapid_commit && parsed.server_duid_len > 0 &&
+            parsed.status_code == STATUS_SUCCESS &&
+            parsed.has_addr && parsed.vlft > 0 &&
+            !IN6_IS_ADDR_UNSPECIFIED(&parsed.addr)) {
+            apply_bound_lease(ifp, &parsed, "bound", now);
+            return;
+        }
+
+        if (ifp->state == STATE_SOLICIT && rtype == DHCP6_ADVERTISE &&
+            parsed.server_duid_len > 0 &&
+            parsed.status_code == STATUS_SUCCESS &&
+            parsed.has_addr && parsed.vlft > 0 &&
+            !IN6_IS_ADDR_UNSPECIFIED(&parsed.addr)) {
+            char astr[INET6_ADDRSTRLEN];
+            fmt_ip6_or_none(parsed.has_addr, &parsed.addr, astr, sizeof(astr));
+            log_msg(&g_cfg, 1,
+                    "%s: ADVERTISE pref=%d addr=%s plft=%u vlft=%u t1=%u t2=%u sduid_len=%zu dns=%d",
+                    ifp->name, parsed.preference, astr, parsed.plft, parsed.vlft,
+                    parsed.t1, parsed.t2, parsed.server_duid_len, parsed.dns_count);
+            ifp->probe_deadline_ms = 0;
+            if (!ifp->have_offer || parsed.preference > ifp->best_offer.preference) {
+                ifp->best_offer = parsed;
+            }
+            if (parsed.preference == 255) {
+                ifp->state = STATE_REQUEST;
+                ifp->have_offer = 0;
+                ifp->req_retries = 0;
+                gen_xid(ifp->xid);
+                ifp->state_start_ms = now;
+                ifp->next_tx_ms = now;
+                ifp->tx_backoff_ms = 1000ULL;
+                g_status_dirty = 1;
+                log_msg(&g_cfg, 1, "%s: received ADVERTISE (pref=255), sending REQUEST", ifp->name);
+            } else if (!ifp->have_offer) {
+                ifp->have_offer = 1;
+                ifp->offer_deadline_ms = now + 150ULL;
+                g_status_dirty = 1;
+                log_msg(&g_cfg, 1, "%s: received ADVERTISE (pref=%d)", ifp->name, parsed.preference);
+            }
+            return;
+        }
+
+        if ((ifp->state == STATE_REQUEST || ifp->state == STATE_RENEW ||
+             ifp->state == STATE_REBIND) && rtype == DHCP6_REPLY) {
+            int server_ok = 0;
+            if (ifp->state == STATE_REQUEST) {
+                server_ok = (parsed.server_duid_len == ifp->best_offer.server_duid_len &&
+                             memcmp(parsed.server_duid, ifp->best_offer.server_duid,
+                                    ifp->best_offer.server_duid_len) == 0);
+            } else if (ifp->state == STATE_RENEW) {
+                server_ok = (parsed.server_duid_len == ifp->active_lease.server_duid_len &&
+                             memcmp(parsed.server_duid, ifp->active_lease.server_duid,
+                                    ifp->active_lease.server_duid_len) == 0);
+            } else {
+                server_ok = (parsed.server_duid_len > 0);
+            }
+            if (!server_ok) continue;
+
+            if (ifp->state == STATE_REQUEST && parsed.status_code != STATUS_SUCCESS) {
+                char req_s[INET6_ADDRSTRLEN], rep_s[INET6_ADDRSTRLEN], hex[224];
+                fmt_ip6_or_none(ifp->best_offer.has_addr, &ifp->best_offer.addr,
+                                req_s, sizeof(req_s));
+                fmt_ip6_or_none(parsed.has_addr, &parsed.addr, rep_s, sizeof(rep_s));
+                format_hex_prefix(rbuf, (size_t)rlen, hex, sizeof(hex));
+                log_msg(&g_cfg, 0,
+                        "%s: REQUEST rejected (status=%u req_addr=%s reply_addr=%s vlft=%u fail=%d raw=%s)",
+                        ifp->name, (unsigned int)parsed.status_code, req_s, rep_s,
+                        parsed.vlft, ifp->req_fail_count + 1, hex);
+                restart_solicit_after_failure(ifp, now);
+                return;
+            }
+
+            if (parsed.status_code == STATUS_SUCCESS &&
+                parsed.has_addr && parsed.vlft == 0) {
+                char req_s[INET6_ADDRSTRLEN], rep_s[INET6_ADDRSTRLEN], hex[224];
+                const struct in6_addr *req_a = (ifp->state == STATE_REQUEST)
+                                               ? &ifp->best_offer.addr : &ifp->active_lease.addr;
+                int has_req = (ifp->state == STATE_REQUEST)
+                              ? ifp->best_offer.has_addr : ifp->active_lease.has_addr;
+                fmt_ip6_or_none(has_req, req_a, req_s, sizeof(req_s));
+                fmt_ip6_or_none(parsed.has_addr, &parsed.addr, rep_s, sizeof(rep_s));
+                format_hex_prefix(rbuf, (size_t)rlen, hex, sizeof(hex));
+                log_msg(&g_cfg, 0,
+                        "%s: REPLY vlft=0 (state=%s req_addr=%s reply_addr=%s plft=%u t1=%u t2=%u fail=%d raw=%s)",
+                        ifp->name, dhcp6_state_str(ifp->state), req_s, rep_s,
+                        parsed.plft, parsed.t1, parsed.t2, ifp->req_fail_count + 1, hex);
+                clear_active_lease_addr(ifp);
+                restart_solicit_after_failure(ifp, now);
+                return;
+            }
+
+            if (ifp->state == STATE_REQUEST && parsed.status_code == STATUS_SUCCESS &&
+                !parsed.has_addr) {
+                char hex[224];
+                format_hex_prefix(rbuf, (size_t)rlen, hex, sizeof(hex));
+                log_msg(&g_cfg, 0,
+                        "%s: REPLY missing IAADDR (state=%s status=%u has_addr=0 fail=%d raw=%s)",
+                        ifp->name, dhcp6_state_str(ifp->state),
+                        (unsigned int)parsed.status_code, ifp->req_fail_count + 1, hex);
+                restart_solicit_after_failure(ifp, now);
+                return;
+            }
+
+            if (parsed.status_code == STATUS_SUCCESS &&
+                parsed.has_addr && parsed.vlft > 0 &&
+                !IN6_IS_ADDR_UNSPECIFIED(&parsed.addr)) {
+                const char *ev = (ifp->state == STATE_RENEW) ? "renew" :
+                                 (ifp->state == STATE_REBIND) ? "rebind" : "bound";
+                apply_bound_lease(ifp, &parsed, ev, now);
+                return;
+            }
+        }
+    }
+}
+
+static void transmit_for_iface(struct dhcp6_iface *ifp, uint64_t now) {
+    if (ensure_iface_sock(ifp) != 0) {
+        ifp->next_tx_ms = now + 30000ULL;
+        return;
+    }
+
+    uint8_t pkt[512];
+    uint16_t elapsed_cs = dhcp6_elapsed_cs(ifp->state_start_ms, now);
+    uint8_t mtype = DHCP6_SOLICIT;
+    const uint8_t *sduid = NULL;
+    size_t sduid_len = 0;
+    struct dhcp6_ia_hint hint;
+    memset(&hint, 0, sizeof(hint));
+    const struct dhcp6_ia_hint *ia_hint = NULL;
+    int want_rc = 0;
+    int omit_iaaddr = 0;
+
+    if (ifp->state == STATE_SOLICIT) {
+        mtype = DHCP6_SOLICIT;
+        want_rc = (ifp->req_fail_count == 0) ? 1 : 0;
+        ifp->stats.tx_solicit++;
+    } else if (ifp->state == STATE_REQUEST) {
+        mtype = DHCP6_REQUEST;
+        sduid = ifp->best_offer.server_duid;
+        sduid_len = ifp->best_offer.server_duid_len;
+        omit_iaaddr = (ifp->req_fail_count >= 2 && (ifp->req_fail_count % 2) == 0);
+        if (!omit_iaaddr) {
+            hint.addr = ifp->best_offer.addr;
+            hint.has_addr = ifp->best_offer.has_addr;
+            hint.t1 = ifp->best_offer.t1;
+            hint.t2 = ifp->best_offer.t2;
+            hint.plft = ifp->best_offer.plft;
+            hint.vlft = ifp->best_offer.vlft;
+            ia_hint = &hint;
+        }
+        ifp->req_retries++;
+        ifp->stats.tx_request++;
+    } else if (ifp->state == STATE_CONFIRM) {
+        mtype = DHCP6_CONFIRM;
+        hint.addr = ifp->active_lease.addr;
+        hint.has_addr = 1;
+        ia_hint = &hint;
+        ifp->confirm_retries++;
+        ifp->stats.tx_confirm++;
+    } else if (ifp->state == STATE_RENEW) {
+        mtype = DHCP6_RENEW;
+        sduid = ifp->active_lease.server_duid;
+        sduid_len = ifp->active_lease.server_duid_len;
+        hint.addr = ifp->active_lease.addr;
+        hint.has_addr = 1;
+        hint.t1 = ifp->active_lease.t1;
+        hint.t2 = ifp->active_lease.t2;
+        hint.plft = ifp->active_lease.plft;
+        hint.vlft = ifp->active_lease.vlft;
+        ia_hint = &hint;
+        ifp->stats.tx_renew++;
+    } else if (ifp->state == STATE_REBIND) {
+        mtype = DHCP6_REBIND;
+        hint.addr = ifp->active_lease.addr;
+        hint.has_addr = 1;
+        hint.t1 = ifp->active_lease.t1;
+        hint.t2 = ifp->active_lease.t2;
+        hint.plft = ifp->active_lease.plft;
+        hint.vlft = ifp->active_lease.vlft;
+        ia_hint = &hint;
+        ifp->stats.tx_rebind++;
+    }
+
+    size_t plen = dhcp6_build_message(pkt, sizeof(pkt), mtype, ifp->xid,
+                                      g_meta.client_duid, g_meta.client_duid_len,
+                                      sduid, sduid_len, ifp->iaid, ia_hint,
+                                      elapsed_cs, want_rc);
+    if (plen > 0) {
+        if (dhcp6_send_packet(ifp->sock_fd, ifp->use_packet, ifp->ifindex,
+                              &ifp->ll_addr, pkt, plen) == 0) {
+            if (mtype == DHCP6_SOLICIT) {
+                log_msg(&g_cfg, 1, "%s: sent msg_type=1 (rc=%d)", ifp->name, want_rc);
+            } else if (mtype == DHCP6_REQUEST) {
+                log_msg(&g_cfg, 1,
+                        "%s: sent msg_type=3 (omit_iaaddr=%d plft=%u vlft=%u)",
+                        ifp->name, omit_iaaddr,
+                        ia_hint ? ia_hint->plft : 0U,
+                        ia_hint ? ia_hint->vlft : 0U);
+            } else {
+                log_msg(&g_cfg, 1, "%s: sent msg_type=%u", ifp->name, (unsigned int)mtype);
+            }
+        } else {
+            log_msg(&g_cfg, 0, "%s: failed to send msg_type=%u: %s",
+                    ifp->name, (unsigned int)mtype, strerror(errno));
+        }
+    }
+
+    if (ifp->state == STATE_SOLICIT && ifp->probe_deadline_ms > 0) {
+        /* Quick M=0 probe: 0s and 2s */
+        ifp->next_tx_ms = now + 2000ULL;
+    } else {
+        ifp->next_tx_ms = now + ifp->tx_backoff_ms;
+        uint64_t max_rt = (ifp->state == STATE_SOLICIT) ? 3600000ULL : 600000ULL;
+        ifp->tx_backoff_ms *= 2ULL;
+        if (ifp->tx_backoff_ms > max_rt) ifp->tx_backoff_ms = max_rt;
+    }
+    g_status_dirty = 1;
+}
+
+static void process_timers(uint64_t now) {
+    for (int i = 0; i < g_iface_count; i++) {
+        struct dhcp6_iface *ifp = &g_ifaces[i];
+        if (!ifp->active || !ifp->managed || ifp->state == STATE_IDLE) continue;
+
+        if (ifp->state == STATE_DORMANT) {
+            if (ifp->probe_deadline_ms > 0 && now >= ifp->probe_deadline_ms) {
+                ifp->probe_deadline_ms = 0;
+                if (ifp->ra.received && !ifp->ra.m_flag && g_cfg.probe_m0 == PROBE_M0_STRICT) {
+                    enter_dormant(ifp);
+                } else if (g_cfg.probe_m0 == PROBE_M0_ONCE && ifp->probe_attempts == 0) {
+                    enter_solicit(ifp, now, 1);
+                }
+            }
+            continue;
+        }
+
+        if (ifp->state == STATE_SOLICIT) {
+            if (ifp->have_offer && now >= ifp->offer_deadline_ms) {
+                ifp->state = STATE_REQUEST;
+                ifp->have_offer = 0;
+                ifp->req_retries = 0;
+                gen_xid(ifp->xid);
+                ifp->state_start_ms = now;
+                ifp->next_tx_ms = now;
+                ifp->tx_backoff_ms = 1000ULL;
+                g_status_dirty = 1;
+                log_msg(&g_cfg, 1, "%s: selected ADVERTISE (pref=%d), sending REQUEST",
+                        ifp->name, ifp->best_offer.preference);
+            } else if (ifp->probe_deadline_ms > 0 && now >= ifp->probe_deadline_ms) {
+                log_msg(&g_cfg, 1, "%s: no DHCPv6 response to M=0 probe", ifp->name);
+                enter_dormant(ifp);
+                continue;
+            }
+        } else if (ifp->state == STATE_BOUND) {
+            if (!ifp->infinite_lease && now >= ifp->t1_ms) {
+                if (ensure_iface_sock(ifp) == 0) {
+                    ifp->state = STATE_RENEW;
+                    gen_xid(ifp->xid);
+                    ifp->state_start_ms = now;
+                    ifp->next_tx_ms = now;
+                    ifp->tx_backoff_ms = 2000ULL;
+                    g_status_dirty = 1;
+                    log_msg(&g_cfg, 1, "%s: T1 reached, entering RENEW", ifp->name);
+                } else {
+                    ifp->t1_ms = now + 5000ULL;
+                }
+            }
+        } else if (ifp->state == STATE_RENEW) {
+            if (!ifp->infinite_lease && now >= ifp->t2_ms) {
+                ifp->state = STATE_REBIND;
+                gen_xid(ifp->xid);
+                ifp->state_start_ms = now;
+                ifp->next_tx_ms = now;
+                ifp->tx_backoff_ms = 2000ULL;
+                g_status_dirty = 1;
+                log_msg(&g_cfg, 1, "%s: T2 reached, entering REBIND", ifp->name);
+            }
+        } else if (ifp->state == STATE_REBIND) {
+            if (!ifp->infinite_lease && now >= ifp->expire_ms) {
+                log_msg(&g_cfg, 0, "%s: lease expired, returning to SOLICIT", ifp->name);
+                clear_active_lease_addr(ifp);
+                enter_solicit(ifp, now, 0);
+            }
+        }
+
+        if (ifp->state == STATE_REQUEST && ifp->req_retries >= MAX_REQUEST_RETRY &&
+            now >= ifp->next_tx_ms) {
+            log_msg(&g_cfg, 0, "%s: REQUEST timed out, returning to SOLICIT", ifp->name);
+            enter_solicit(ifp, now, 0);
+        } else if (ifp->state == STATE_CONFIRM && ifp->confirm_retries >= MAX_CONFIRM_RETRY &&
+                   now >= ifp->next_tx_ms) {
+            log_msg(&g_cfg, 0, "%s: CONFIRM timed out, restarting SOLICIT", ifp->name);
+            clear_active_lease_addr(ifp);
+            enter_solicit(ifp, now, 0);
+        }
+
+        if (ifp->state != STATE_IDLE && ifp->state != STATE_DORMANT &&
+            ifp->state != STATE_BOUND &&
+            !(ifp->state == STATE_SOLICIT && ifp->have_offer) &&
+            ifp->next_tx_ms > 0 && now >= ifp->next_tx_ms) {
+            transmit_for_iface(ifp, now);
+        }
+    }
+}
+
+static uint64_t compute_next_deadline_ms(void) {
+    uint64_t earliest = 0;
+
+    for (int i = 0; i < g_iface_count; i++) {
+        const struct dhcp6_iface *ifp = &g_ifaces[i];
+        if (!ifp->active || !ifp->managed || ifp->state == STATE_IDLE) continue;
+
+        uint64_t cand = 0;
+        switch (ifp->state) {
+            case STATE_DORMANT:
+                cand = ifp->probe_deadline_ms;
+                break;
+            case STATE_SOLICIT:
+                if (ifp->have_offer) {
+                    cand = ifp->offer_deadline_ms;
+                } else {
+                    cand = ifp->next_tx_ms;
+                    if (ifp->probe_deadline_ms > 0 &&
+                        (cand == 0 || ifp->probe_deadline_ms < cand)) {
+                        cand = ifp->probe_deadline_ms;
                     }
-                    lease->iaid = iaid;
-                    lease->t1 = ((uint32_t)val[4] << 24) | ((uint32_t)val[5] << 16) |
-                                ((uint32_t)val[6] << 8) | (uint32_t)val[7];
-                    lease->t2 = ((uint32_t)val[8] << 24) | ((uint32_t)val[9] << 16) |
-                                ((uint32_t)val[10] << 8) | (uint32_t)val[11];
-
-                    size_t sub = 12;
-                    while (sub + 4 <= olen) {
-                        uint16_t scode = (uint16_t)(((uint16_t)val[sub] << 8) | val[sub + 1]);
-                        uint16_t solen = (uint16_t)(((uint16_t)val[sub + 2] << 8) | val[sub + 3]);
-                        sub += 4;
-                        if (sub + solen > olen) return -2;
-
-                        if (scode == OPT_IAADDR && solen >= 24) {
-                            struct in6_addr ia_addr;
-                            memcpy(&ia_addr, val + sub, 16);
-                            uint32_t ia_plft = ((uint32_t)val[sub + 16] << 24) |
-                                               ((uint32_t)val[sub + 17] << 16) |
-                                               ((uint32_t)val[sub + 18] << 8) | (uint32_t)val[sub + 19];
-                            uint32_t ia_vlft = ((uint32_t)val[sub + 20] << 24) |
-                                               ((uint32_t)val[sub + 21] << 16) |
-                                               ((uint32_t)val[sub + 22] << 8) | (uint32_t)val[sub + 23];
-
-                            uint16_t iaaddr_status = 0;
-                            size_t asub = sub + 24;
-                            while (asub + 4 <= sub + solen) {
-                                uint16_t acode = (uint16_t)(((uint16_t)val[asub] << 8) | val[asub + 1]);
-                                uint16_t aolen = (uint16_t)(((uint16_t)val[asub + 2] << 8) | val[asub + 3]);
-                                asub += 4;
-                                if (asub + aolen > sub + solen) return -2;
-                                if (acode == OPT_STATUS_CODE && aolen >= 2) {
-                                    uint16_t ast = (uint16_t)(((uint16_t)val[asub] << 8) | val[asub + 1]);
-                                    if (ast != 0) iaaddr_status = ast;
-                                }
-                                asub += aolen;
-                            }
-                            if (asub != sub + solen) return -2;
-
-                            if (iaaddr_status != 0) {
-                                if (lease->status_code == 0 && !lease->has_addr) {
-                                    lease->status_code = iaaddr_status;
-                                }
-                            } else if (ia_vlft > 0) {
-                                if (!lease->has_addr || lease->vlft == 0) {
-                                    lease->addr = ia_addr;
-                                    lease->plft = ia_plft;
-                                    lease->vlft = ia_vlft;
-                                    lease->has_addr = 1;
-                                }
-                            } else {
-                                lease->has_revoked_addr = 1;
-                                lease->revoked_addr = ia_addr;
-                                if (!lease->has_addr) {
-                                    lease->addr = ia_addr;
-                                    lease->plft = 0;
-                                    lease->vlft = 0;
-                                    lease->has_addr = 1;
-                                }
-                            }
-                        } else if (scode == OPT_STATUS_CODE && solen >= 2) {
-                            uint16_t st = (uint16_t)(((uint16_t)val[sub] << 8) | val[sub + 1]);
-                            if (st != 0) lease->status_code = st;
-                        }
-                        sub += solen;
-                    }
-                    if (sub != olen) return -2;
                 }
                 break;
-            case OPT_DNS_SERVERS:
-                for (size_t i = 0; i + 16 <= olen && lease->dns_count < MAX_DNS_SERVERS; i += 16) {
-                    memcpy(&lease->dns[lease->dns_count++], val + i, 16);
+            case STATE_REQUEST:
+            case STATE_CONFIRM:
+                cand = ifp->next_tx_ms;
+                break;
+            case STATE_BOUND:
+                if (!ifp->infinite_lease) cand = ifp->t1_ms;
+                break;
+            case STATE_RENEW:
+                cand = ifp->next_tx_ms;
+                if (!ifp->infinite_lease && ifp->t2_ms > 0 &&
+                    (cand == 0 || ifp->t2_ms < cand)) {
+                    cand = ifp->t2_ms;
+                }
+                break;
+            case STATE_REBIND:
+                cand = ifp->next_tx_ms;
+                if (!ifp->infinite_lease && ifp->expire_ms > 0 &&
+                    (cand == 0 || ifp->expire_ms < cand)) {
+                    cand = ifp->expire_ms;
                 }
                 break;
             default:
                 break;
         }
-        off += olen;
-    }
 
-    if (off != len) return -2;
-    return client_matched ? 0 : -3;
+        if (cand > 0 && (earliest == 0 || cand < earliest)) {
+            earliest = cand;
+        }
+    }
+    if (g_cfg.oneshot && g_oneshot_deadline_ms > 0 &&
+        (earliest == 0 || g_oneshot_deadline_ms < earliest)) {
+        earliest = g_oneshot_deadline_ms;
+    }
+    return earliest;
 }
 
-/* Open standard UDP/546 socket bound directly to link-local address without SO_REUSEADDR */
-static int open_udp_socket(const char *iface, int ifindex, const struct in6_addr *ll_addr) {
-    int fd = socket(AF_INET6, SOCK_DGRAM | SOCK_CLOEXEC, IPPROTO_UDP);
-    if (fd < 0) return -1;
+static void arm_timerfd(uint64_t deadline_ms) {
+    if (g_timer_fd < 0) return;
+    struct itimerspec its;
+    memset(&its, 0, sizeof(its));
 
-    if (setsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE, iface, (socklen_t)strlen(iface) + 1) < 0) {
-        int saved = errno;
-        close(fd);
-        errno = saved;
-        return -1;
+    if (deadline_ms > 0) {
+        its.it_value.tv_sec = (time_t)(deadline_ms / 1000ULL);
+        its.it_value.tv_nsec = (long)((deadline_ms % 1000ULL) * 1000000ULL);
+        if (its.it_value.tv_sec == 0 && its.it_value.tv_nsec == 0) {
+            its.it_value.tv_nsec = 1000000L;
+        }
     }
-
-    int mif = ifindex;
-    setsockopt(fd, IPPROTO_IPV6, IPV6_MULTICAST_IF, &mif, sizeof(mif));
-    int hops = 1;
-    setsockopt(fd, IPPROTO_IPV6, IPV6_MULTICAST_HOPS, &hops, sizeof(hops));
-
-    struct sockaddr_in6 sin6;
-    memset(&sin6, 0, sizeof(sin6));
-    sin6.sin6_family = AF_INET6;
-    sin6.sin6_port = htons(DHCP6_CLIENT_PORT);
-    sin6.sin6_addr = *ll_addr;
-    sin6.sin6_scope_id = (uint32_t)ifindex;
-
-    if (bind(fd, (struct sockaddr *)&sin6, sizeof(sin6)) < 0) {
-        int saved = errno;
-        close(fd);
-        errno = saved;
-        return -1;
-    }
-    return fd;
+    timerfd_settime(g_timer_fd, TFD_TIMER_ABSTIME, &its, NULL);
 }
 
-/* Open AF_PACKET/SOCK_DGRAM socket with BPF filter for UDP dst port 546 */
-static int open_packet_socket(int ifindex) {
-    int fd = socket(AF_PACKET, SOCK_DGRAM | SOCK_CLOEXEC, htons(ETH_P_IPV6));
-    if (fd < 0) return -1;
+static void handle_reload_signal(uint64_t now) {
+    log_msg(&g_cfg, 0, "Reloading configuration");
+    int prev_force_raw = g_cfg.force_raw;
+    enum probe_m0_mode prev_probe_m0 = g_cfg.probe_m0;
+    enum iface_disc_mode prev_iface_mode = g_cfg.iface_mode;
+    int prev_custom_count = g_cfg.custom_iface_count;
+    char prev_custom_ifaces[MAX_CUSTOM_IFACES][IFNAMSIZ];
+    memcpy(prev_custom_ifaces, g_cfg.custom_ifaces, sizeof(prev_custom_ifaces));
 
-    /* BPF filter on L3 IPv6 packet (SOCK_DGRAM strips Ethernet header):
-     * [0] Load byte at offset 6 (Next Header)
-     * [1] Jump if == 17 (UDP) else drop
-     * [2] Load half-word at offset 42 (UDP dst port: 40 + 2)
-     * [3] Jump if == 546 else drop
-     * [4] Return 65535
-     * [5] Return 0
-     */
-    struct sock_filter bpf_code[] = {
-        BPF_STMT(BPF_LD | BPF_B | BPF_ABS, 6),
-        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, IPPROTO_UDP, 0, 3),
-        BPF_STMT(BPF_LD | BPF_H | BPF_ABS, 42),
-        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, DHCP6_CLIENT_PORT, 0, 1),
-        BPF_STMT(BPF_RET | BPF_K, 65535),
-        BPF_STMT(BPF_RET | BPF_K, 0),
-    };
-    struct sock_fprog bpf = {
-        .len = (unsigned short)(sizeof(bpf_code) / sizeof(bpf_code[0])),
-        .filter = bpf_code,
-    };
-    if (setsockopt(fd, SOL_SOCKET, SO_ATTACH_FILTER, &bpf, sizeof(bpf)) < 0) {
-        int saved = errno;
-        close(fd);
-        errno = saved;
-        return -1;
-    }
+    load_config_file(&g_cfg);
 
-    struct sockaddr_ll sll;
-    memset(&sll, 0, sizeof(sll));
-    sll.sll_family = AF_PACKET;
-    sll.sll_protocol = htons(ETH_P_IPV6);
-    sll.sll_ifindex = ifindex;
-    if (bind(fd, (struct sockaddr *)&sll, sizeof(sll)) < 0) {
-        int saved = errno;
-        close(fd);
-        errno = saved;
-        return -1;
-    }
-    return fd;
-}
-
-static int send_dhcp6(int fd, int use_packet, int ifindex,
-                      const struct in6_addr *ll_src,
-                      const uint8_t *payload, size_t payload_len) {
-    struct in6_addr dst_mcast;
-    inet_pton(AF_INET6, "ff02::1:2", &dst_mcast);
-
-    if (!use_packet) {
-        struct sockaddr_in6 dst;
-        memset(&dst, 0, sizeof(dst));
-        dst.sin6_family = AF_INET6;
-        dst.sin6_port = htons(DHCP6_SERVER_PORT);
-        dst.sin6_addr = dst_mcast;
-        dst.sin6_scope_id = (uint32_t)ifindex;
-        ssize_t n = sendto(fd, payload, payload_len, 0,
-                           (struct sockaddr *)&dst, sizeof(dst));
-        return n == (ssize_t)payload_len ? 0 : -1;
-    }
-
-    uint8_t frame[MAX_PKT_SIZE];
-    size_t total_udp = sizeof(struct udphdr) + payload_len;
-    size_t total_ip = sizeof(struct ip6_hdr) + total_udp;
-    if (total_ip > sizeof(frame)) return -1;
-
-    memset(frame, 0, total_ip);
-    struct ip6_hdr *ip6 = (struct ip6_hdr *)frame;
-    ip6->ip6_flow = htonl(0x60000000U);
-    ip6->ip6_plen = htons((uint16_t)total_udp);
-    ip6->ip6_nxt = IPPROTO_UDP;
-    ip6->ip6_hops = 1;
-    ip6->ip6_src = *ll_src;
-    ip6->ip6_dst = dst_mcast;
-
-    struct udphdr *udp = (struct udphdr *)(frame + sizeof(struct ip6_hdr));
-    udp->source = htons(DHCP6_CLIENT_PORT);
-    udp->dest = htons(DHCP6_SERVER_PORT);
-    udp->len = htons((uint16_t)total_udp);
-    memcpy(frame + sizeof(struct ip6_hdr) + sizeof(struct udphdr), payload, payload_len);
-    udp->check = dhcp6_udp_checksum(&ip6->ip6_src, &ip6->ip6_dst,
-                                    (const uint8_t *)udp, total_udp);
-
-    struct sockaddr_ll sll;
-    memset(&sll, 0, sizeof(sll));
-    sll.sll_family = AF_PACKET;
-    sll.sll_protocol = htons(ETH_P_IPV6);
-    sll.sll_ifindex = ifindex;
-    sll.sll_halen = 6;
-    /* IPv6 multicast MAC for ff02::1:2 -> 33:33:00:01:00:02 */
-    sll.sll_addr[0] = 0x33; sll.sll_addr[1] = 0x33;
-    sll.sll_addr[2] = 0x00; sll.sll_addr[3] = 0x01;
-    sll.sll_addr[4] = 0x00; sll.sll_addr[5] = 0x02;
-
-    ssize_t n = sendto(fd, frame, total_ip, 0, (struct sockaddr *)&sll, sizeof(sll));
-    return n == (ssize_t)total_ip ? 0 : -1;
-}
-
-ssize_t dhcp6_extract_udp_payload(const uint8_t *frame, size_t frame_len,
-                                  const struct in6_addr *expected_dst,
-                                  uint8_t *out, size_t cap) {
-    if (frame_len <= sizeof(struct ip6_hdr) + sizeof(struct udphdr)) return -1;
-
-    const struct ip6_hdr *ip6 = (const struct ip6_hdr *)frame;
-    if ((ip6->ip6_vfc >> 4) != 6 || ip6->ip6_nxt != IPPROTO_UDP) return -1;
-
-    if (expected_dst &&
-        memcmp(&ip6->ip6_dst, expected_dst, sizeof(struct in6_addr)) != 0) {
-        return -1;
-    }
-
-    const struct udphdr *udp = (const struct udphdr *)(frame + sizeof(struct ip6_hdr));
-    if (ntohs(udp->dest) != DHCP6_CLIENT_PORT) return -1;
-
-    size_t ulen = ntohs(udp->len);
-    size_t ip_plen = ntohs(ip6->ip6_plen);
-    if (ulen < sizeof(struct udphdr) || ip_plen < ulen ||
-        sizeof(struct ip6_hdr) + ulen > frame_len) {
-        return -1;
-    }
-
-    /* RFC 8200: IPv6 UDP packets with zero checksum must be discarded */
-    if (udp->check == 0 ||
-        dhcp6_udp_checksum(&ip6->ip6_src, &ip6->ip6_dst,
-                           (const uint8_t *)udp, ulen) != 0xFFFFU) {
-        return -1;
-    }
-
-    size_t plen = ulen - sizeof(struct udphdr);
-    if (plen > cap) return -1;
-    memcpy(out, frame + sizeof(struct ip6_hdr) + sizeof(struct udphdr), plen);
-    return (ssize_t)plen;
-}
-
-static ssize_t recv_dhcp6(int fd, int use_packet, const struct in6_addr *ll_addr,
-                          uint8_t *out, size_t cap) {
-    if (!use_packet) {
-        return recvfrom(fd, out, cap, 0, NULL, NULL);
-    }
-    uint8_t frame[MAX_PKT_SIZE];
-    struct sockaddr_ll sll;
-    socklen_t slen = sizeof(sll);
-    ssize_t n = recvfrom(fd, frame, sizeof(frame), 0, (struct sockaddr *)&sll, &slen);
-    if (n <= 0) return -1;
-    if (sll.sll_pkttype == PACKET_OUTGOING) return -1;
-    return dhcp6_extract_udp_payload(frame, (size_t)n, ll_addr, out, cap);
-}
-
-static void run_hook(const struct dhcp6_config *cfg, const char *event,
-                     const struct dhcp6_lease *lease, const struct in6_addr *old_addr) {
-    if (!cfg->hook_script[0]) return;
-
-    char addr_str[INET6_ADDRSTRLEN] = "";
-    char old_addr_str[INET6_ADDRSTRLEN] = "";
-    char dns_list[MAX_DNS_SERVERS * (INET6_ADDRSTRLEN + 1)] = "";
-    if (lease && !IN6_IS_ADDR_UNSPECIFIED(&lease->addr)) {
-        inet_ntop(AF_INET6, &lease->addr, addr_str, sizeof(addr_str));
-    }
-    if (old_addr && !IN6_IS_ADDR_UNSPECIFIED(old_addr)) {
-        inet_ntop(AF_INET6, old_addr, old_addr_str, sizeof(old_addr_str));
-    }
-    if (lease) {
-        for (int i = 0; i < lease->dns_count; i++) {
-            char dbuf[INET6_ADDRSTRLEN];
-            if (inet_ntop(AF_INET6, &lease->dns[i], dbuf, sizeof(dbuf))) {
-                if (dns_list[0]) strncat(dns_list, " ", sizeof(dns_list) - strlen(dns_list) - 1);
-                strncat(dns_list, dbuf, sizeof(dns_list) - strlen(dns_list) - 1);
+    int custom_changed = (prev_iface_mode != g_cfg.iface_mode ||
+                          prev_custom_count != g_cfg.custom_iface_count);
+    if (!custom_changed && g_cfg.iface_mode == IFACE_MODE_CUSTOM) {
+        for (int i = 0; i < g_cfg.custom_iface_count; i++) {
+            if (strcmp(prev_custom_ifaces[i], g_cfg.custom_ifaces[i]) != 0) {
+                custom_changed = 1;
+                break;
             }
         }
     }
+    if (custom_changed) {
+        g_nl_resync_needed = 1;
+    }
 
-    pid_t pid = fork();
-    if (pid == 0) {
-        setenv("DHCP6_EVENT", event, 1);
-        setenv("DHCP6_IFACE", cfg->iface, 1);
-        setenv("DHCP6_ADDR", addr_str, 1);
-        setenv("DHCP6_OLD_ADDR", old_addr_str, 1);
-        setenv("DHCP6_DNS", dns_list, 1);
+    apply_captive_portal_setting(&g_cfg, g_cfg.disable_captive_portal);
 
-        char nbuf[32];
-        snprintf(nbuf, sizeof(nbuf), "%u", lease ? lease->plft : 0U);
-        setenv("DHCP6_PLFT", nbuf, 1);
-        snprintf(nbuf, sizeof(nbuf), "%u", lease ? lease->vlft : 0U);
-        setenv("DHCP6_VLFT", nbuf, 1);
-        snprintf(nbuf, sizeof(nbuf), "%u", lease ? lease->t1 : 0U);
-        setenv("DHCP6_T1", nbuf, 1);
-        snprintf(nbuf, sizeof(nbuf), "%u", lease ? lease->t2 : 0U);
-        setenv("DHCP6_T2", nbuf, 1);
-
-        execl("/system/bin/sh", "sh", cfg->hook_script, (char *)NULL);
-        execl("/bin/sh", "sh", cfg->hook_script, (char *)NULL);
-        _exit(127);
-    } else if (pid > 0) {
-        int status = 0;
-        while (waitpid(pid, &status, 0) < 0) {
-            if (errno != EINTR) {
-                log_msg(cfg, 0, "Hook %s waitpid failed: %s", event, strerror(errno));
-                return;
+    for (int i = 0; i < g_iface_count; i++) {
+        struct dhcp6_iface *ifp = &g_ifaces[i];
+        if (!ifp->active) continue;
+        ifp->dns_nat_failed = 0;
+        ifp->managed = is_role_managed(&g_cfg, ifp->name, ifp->role);
+        evaluate_iface_readiness(ifp, now);
+        if (ifp->managed) {
+            if (prev_force_raw != g_cfg.force_raw && ifp->sock_fd >= 0) {
+                close_iface_sock(ifp);
+                ensure_iface_sock(ifp);
+            }
+            if (prev_probe_m0 == PROBE_M0_STRICT &&
+                g_cfg.probe_m0 == PROBE_M0_ONCE &&
+                ifp->state == STATE_DORMANT &&
+                ifp->probe_deadline_ms == 0 &&
+                ifp->has_ll &&
+                (ifp->flags & IFF_UP) &&
+                (ifp->flags & IFF_LOWER_UP)) {
+                enter_solicit(ifp, now, !ifp->ra.m_flag);
             }
         }
-        if (WIFEXITED(status) && WEXITSTATUS(status) != 0) {
-            log_msg(cfg, 0, "Hook %s exited with status %d", event, WEXITSTATUS(status));
-        } else if (WIFSIGNALED(status)) {
-            log_msg(cfg, 0, "Hook %s terminated by signal %d", event, WTERMSIG(status));
+        if (ifp->state == STATE_BOUND) {
+            sync_routes_for_iface(ifp);
+            sync_iface_dns_nat(&g_cfg, ifp);
         }
-    } else {
-        log_msg(cfg, 0, "Failed to fork hook %s: %s", event, strerror(errno));
     }
+    detect_udp546_holder(g_meta.udp546_holder, sizeof(g_meta.udp546_holder));
+    g_status_dirty = 1;
 }
 
-static void gen_xid(uint8_t xid[3]) {
-    int fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
-    if (fd >= 0) {
-        ssize_t n = read(fd, xid, 3);
-        close(fd);
-        if (n == 3) return;
+static void handle_force_renew_signal(uint64_t now) {
+    log_msg(&g_cfg, 0, "Manual renew / probe requested (SIGUSR2)");
+    for (int i = 0; i < g_iface_count; i++) {
+        struct dhcp6_iface *ifp = &g_ifaces[i];
+        if (!ifp->active || !ifp->managed) continue;
+        if (!ifp->has_ll || !(ifp->flags & IFF_UP) || !(ifp->flags & IFF_LOWER_UP)) continue;
+
+        ifp->req_fail_count = 0;
+        if (ifp->state == STATE_BOUND) {
+            if (ensure_iface_sock(ifp) == 0) {
+                ifp->state = STATE_RENEW;
+                gen_xid(ifp->xid);
+                ifp->state_start_ms = now;
+                ifp->next_tx_ms = now;
+                ifp->tx_backoff_ms = 2000ULL;
+            }
+        } else if (ifp->state == STATE_DORMANT) {
+            if (g_ra_fd >= 0 &&
+                icmp6_send_rs(g_ra_fd, ifp->ifindex,
+                              (ifp->arptype == ARPHRD_ETHER) ? ifp->mac : NULL) < 0) {
+                log_msg(&g_cfg, 1, "%s: failed to send ICMPv6 RS: %s",
+                        ifp->name, strerror(errno));
+            }
+            enter_solicit(ifp, now, !ifp->ra.m_flag);
+        }
     }
-    uint32_t r = (uint32_t)rand();
-    xid[0] = (uint8_t)((r >> 16) & 0xFFU);
-    xid[1] = (uint8_t)((r >> 8) & 0xFFU);
-    xid[2] = (uint8_t)(r & 0xFFU);
+    g_status_dirty = 1;
 }
 
-#ifndef TESTING
+static int check_mod_disable_flags(const char *mod_dir) {
+    if (!mod_dir || !mod_dir[0]) return 0;
+    char path[300];
+    struct stat st;
+    snprintf(path, sizeof(path), "%s/disable", mod_dir);
+    if (stat(path, &st) == 0) return 1;
+    snprintf(path, sizeof(path), "%s/remove", mod_dir);
+    if (stat(path, &st) == 0) return 1;
+    return 0;
+}
+
 static void usage(const char *prog) {
     fprintf(stderr,
-            "Usage: %s -i <iface> [-d <duid_file>] [-s <hook_script>] [-p <pid_file>] [-l <log_file>] [-R] [-1] [-v]\n"
-            "  -R  Force AF_PACKET raw mode (bypass UDP 546 bind conflict)\n"
-            "  -1  Oneshot mode (exit after acquiring lease)\n"
-            "  -v  Verbose logging\n",
+            "Usage: %s [options]\n"
+            "  -c <config_file>   Path to dhcp6.conf\n"
+            "  -d <duid_file>     Path to persistent DUID file\n"
+            "  -n <dns_script>    Path to dhcp6_dns.sh helper\n"
+            "  -p <pid_file>      Path to PID file\n"
+            "  -l <log_file>      Path to log file\n"
+            "  -s <status_file>   Path to status.json output\n"
+            "  -m <mod_dir>       Module directory to watch for disable/remove\n"
+            "  -i <iface>         Manage only single named interface\n"
+            "  -R                 Force AF_PACKET raw mode\n"
+            "  -1                 Oneshot mode (exit after acquiring lease on -i iface)\n"
+            "  -v                 Verbose logging\n",
             prog);
 }
 
 int main(int argc, char **argv) {
-    struct dhcp6_config cfg;
-    memset(&cfg, 0, sizeof(cfg));
+    memset(&g_cfg, 0, sizeof(g_cfg));
+    memset(&g_meta, 0, sizeof(g_meta));
+    memset(g_ifaces, 0, sizeof(g_ifaces));
+    memset(g_ipv4, 0, sizeof(g_ipv4));
 
     int opt;
-    while ((opt = getopt(argc, argv, "i:d:s:p:l:R1vh")) != -1) {
+    while ((opt = getopt(argc, argv, "c:d:n:p:l:s:m:i:R1vh")) != -1) {
         switch (opt) {
-            case 'i': snprintf(cfg.iface, sizeof(cfg.iface), "%s", optarg); break;
-            case 'd': snprintf(cfg.duid_file, sizeof(cfg.duid_file), "%s", optarg); break;
-            case 's': snprintf(cfg.hook_script, sizeof(cfg.hook_script), "%s", optarg); break;
-            case 'p': snprintf(cfg.pid_file, sizeof(cfg.pid_file), "%s", optarg); break;
-            case 'l': snprintf(cfg.log_file, sizeof(cfg.log_file), "%s", optarg); break;
-            case 'R': cfg.force_raw = 1; break;
-            case '1': cfg.oneshot = 1; break;
-            case 'v': cfg.verbose = 1; break;
+            case 'c': snprintf(g_cfg.config_file, sizeof(g_cfg.config_file), "%s", optarg); break;
+            case 'd': snprintf(g_cfg.duid_file, sizeof(g_cfg.duid_file), "%s", optarg); break;
+            case 'n': snprintf(g_cfg.dns_script, sizeof(g_cfg.dns_script), "%s", optarg); break;
+            case 'p': snprintf(g_cfg.pid_file, sizeof(g_cfg.pid_file), "%s", optarg); break;
+            case 'l': snprintf(g_cfg.log_file, sizeof(g_cfg.log_file), "%s", optarg); break;
+            case 's': snprintf(g_cfg.status_file, sizeof(g_cfg.status_file), "%s", optarg); break;
+            case 'm': snprintf(g_cfg.mod_dir, sizeof(g_cfg.mod_dir), "%s", optarg); break;
+            case 'i': snprintf(g_cfg.single_iface, sizeof(g_cfg.single_iface), "%s", optarg); break;
+            case 'R': g_cli_force_raw = 1; break;
+            case '1': g_cfg.oneshot = 1; break;
+            case 'v': g_cli_verbose = 1; break;
             default: usage(argv[0]); return 1;
         }
     }
 
-    if (!cfg.iface[0]) {
-        usage(argv[0]);
+    if (g_cfg.oneshot && !g_cfg.single_iface[0]) {
+        fprintf(stderr, "Error: -1 (oneshot) requires -i <iface>\n");
         return 1;
     }
+    if (check_mod_disable_flags(g_cfg.mod_dir)) {
+        return 0;
+    }
 
-    struct sigaction sa;
-    memset(&sa, 0, sizeof(sa));
-    sa.sa_handler = handle_signal;
-    sigemptyset(&sa.sa_mask);
-    sigaction(SIGINT, &sa, NULL);
-    sigaction(SIGTERM, &sa, NULL);
+    load_config_file(&g_cfg);
+
+    /* Create timerfd first so we know exact clock domain (CLOCK_BOOTTIME_ALARM vs MONOTONIC) */
+    g_timer_fd = timerfd_create(CLOCK_BOOTTIME_ALARM, TFD_NONBLOCK | TFD_CLOEXEC);
+    if (g_timer_fd >= 0) {
+        g_mono_clock = CLOCK_BOOTTIME;
+        g_meta.wake_alarm_supported = 1;
+    } else {
+        g_timer_fd = timerfd_create(CLOCK_BOOTTIME, TFD_NONBLOCK | TFD_CLOEXEC);
+        if (g_timer_fd >= 0) {
+            g_mono_clock = CLOCK_BOOTTIME;
+        } else {
+            g_timer_fd = timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC);
+            g_mono_clock = CLOCK_MONOTONIC;
+        }
+        g_meta.wake_alarm_supported = 0;
+    }
+
+    sigset_t mask;
+    sigemptyset(&mask);
+    sigaddset(&mask, SIGINT);
+    sigaddset(&mask, SIGTERM);
+    sigaddset(&mask, SIGHUP);
+    sigaddset(&mask, SIGUSR1);
+    sigaddset(&mask, SIGUSR2);
+    sigprocmask(SIG_BLOCK, &mask, NULL);
+    g_sig_fd = signalfd(-1, &mask, SFD_NONBLOCK | SFD_CLOEXEC);
 
     srand((unsigned int)(time(NULL) ^ getpid()));
 
-    write_pidfile_atomic(cfg.pid_file);
+    g_meta.pid = getpid();
+    g_meta.running = 1;
+    snprintf(g_meta.version, sizeof(g_meta.version), "%s", DHCP6NA_VERSION);
+    g_meta.started_epoch = time(NULL);
+    detect_udp546_holder(g_meta.udp546_holder, sizeof(g_meta.udp546_holder));
 
-    int ifindex = 0;
-    uint8_t mac[6] = {0};
-    unsigned short hwtype = 0;
-    struct in6_addr ll_addr;
-    memset(&ll_addr, 0, sizeof(ll_addr));
-    /* Wait briefly for non-tentative link-local address (DAD completion) */
-    for (int retry = 0; retry < 15 && g_running; retry++) {
-        if (get_iface_info(cfg.iface, &ifindex, mac, &hwtype, &ll_addr) == 0) break;
-        sleep(1);
-    }
-    if (ifindex == 0 || IN6_IS_ADDR_UNSPECIFIED(&ll_addr)) {
-        log_msg(&cfg, 0, "Interface %s has no ready link-local IPv6 address", cfg.iface);
-        remove_own_pidfile(cfg.pid_file);
+    write_pidfile_atomic(g_cfg.pid_file);
+
+    g_rt_nl_fd = nl_open_route_monitor();
+    if (g_rt_nl_fd < 0) {
+        log_msg(&g_cfg, 0, "Failed to open NETLINK_ROUTE monitor: %s", strerror(errno));
+        remove_own_pidfile(g_cfg.pid_file);
         return 2;
     }
 
-    uint8_t client_duid[MAX_DUID_LEN];
-    size_t client_duid_len = load_or_create_duid(cfg.duid_file, mac, client_duid, sizeof(client_duid));
-    uint32_t iaid = ((uint32_t)mac[2] << 24) | ((uint32_t)mac[3] << 16) |
-                    ((uint32_t)mac[4] << 8) | (uint32_t)mac[5];
-    if (iaid == 0) iaid = 1;
+    g_ra_fd = icmp6_open_ra_socket();
+    if (g_ra_fd < 0) {
+        log_msg(&g_cfg, 0, "Warning: ICMPv6 RA socket unavailable (%s)", strerror(errno));
+    }
 
-    int use_packet = cfg.force_raw;
-    int sock = -1;
-    if (!use_packet) {
-        sock = open_udp_socket(cfg.iface, ifindex, &ll_addr);
-        if (sock < 0) {
-            if (errno == EADDRINUSE) {
-                log_msg(&cfg, 0,
-                        "UDP 546 in use (Android NetworkStack); switching to AF_PACKET bypass mode");
-            } else {
-                log_msg(&cfg, 0, "UDP socket failed (%s); switching to AF_PACKET mode", strerror(errno));
+    if (g_cfg.mod_dir[0]) {
+        g_inotify_fd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+        if (g_inotify_fd >= 0) {
+            inotify_add_watch(g_inotify_fd, g_cfg.mod_dir, IN_CREATE | IN_MOVED_TO);
+        }
+    }
+
+    /* Initial netlink dumps to populate interfaces, MACs, IPv4 & IPv6 addresses */
+    if (nl_send_dump(g_rt_nl_fd, RTM_GETLINK, AF_UNSPEC) == 0) drain_rt_netlink(1);
+
+    uint8_t duid_mac[6] = {0};
+    for (int pass = 0; pass < 2; pass++) {
+        int found_mac = 0;
+        for (int i = 0; i < g_iface_count; i++) {
+            if (!g_ifaces[i].active || g_ifaces[i].role == IF_ROLE_IGNORED) continue;
+            if (pass == 0 && g_ifaces[i].role != IF_ROLE_WLAN_STA) continue;
+            int nz = 0;
+            for (int b = 0; b < 6; b++) {
+                if (g_ifaces[i].mac[b] != 0) { nz = 1; break; }
             }
-            use_packet = 1;
+            if (nz) {
+                memcpy(duid_mac, g_ifaces[i].mac, 6);
+                found_mac = 1;
+                break;
+            }
         }
+        if (found_mac) break;
     }
-    if (use_packet) {
-        if (hwtype != 0 && hwtype != ARPHRD_ETHER) {
-            log_msg(&cfg, 0,
-                    "Warning: AF_PACKET mode assumes Ethernet/Wi-Fi L2 framing (iface %s hwtype=%u)",
-                    cfg.iface, (unsigned int)hwtype);
-        }
-        sock = open_packet_socket(ifindex);
-        if (sock < 0) {
-            log_msg(&cfg, 0, "Failed to open AF_PACKET socket: %s", strerror(errno));
-            remove_own_pidfile(cfg.pid_file);
-            return 3;
-        }
+    g_meta.client_duid_len = load_or_create_duid(g_cfg.duid_file, duid_mac,
+                                                 g_meta.client_duid, sizeof(g_meta.client_duid));
+
+    if (nl_send_dump(g_rt_nl_fd, RTM_GETADDR, AF_INET) == 0) drain_rt_netlink(1);
+    if (nl_send_dump(g_rt_nl_fd, RTM_GETADDR, AF_INET6) == 0) drain_rt_netlink(1);
+
+    apply_captive_portal_setting(&g_cfg, g_cfg.disable_captive_portal);
+
+    log_msg(&g_cfg, 0,
+            "Daemon v%s started (mode=%s, iface_mode=%s, alarm=%s, udp546=%s)",
+            DHCP6NA_VERSION,
+            g_cfg.force_raw ? "raw" : "auto",
+            g_cfg.iface_mode == IFACE_MODE_CUSTOM ? "custom" : "auto",
+            g_meta.wake_alarm_supported ? "BOOTTIME_ALARM" : "BOOTTIME",
+            g_meta.udp546_holder);
+
+    int exit_code = 0;
+    if (g_cfg.oneshot) {
+        g_oneshot_deadline_ms = now_boot_ms() + 20000ULL;
     }
-
-    log_msg(&cfg, 0, "Started on %s (ifindex=%d, mode=%s)",
-            cfg.iface, ifindex, use_packet ? "AF_PACKET" : "UDP/546");
-
-    enum client_state state = STATE_SOLICIT;
-    struct dhcp6_lease active_lease;
-    struct dhcp6_lease best_offer;
-    memset(&active_lease, 0, sizeof(active_lease));
-    memset(&best_offer, 0, sizeof(best_offer));
-
-    uint8_t xid[3];
-    gen_xid(xid);
-    uint64_t state_start_ms = now_ms();
-    uint64_t next_tx_ms = state_start_ms;
-    uint64_t tx_backoff_ms = 1000;
-    uint64_t t1_ms = 0, t2_ms = 0, expire_ms = 0;
-    uint64_t offer_deadline_ms = 0;
-    int have_offer = 0;
-    int infinite_lease = 0;
-    int req_retries = 0;
 
     while (g_running) {
-        uint64_t now = now_ms();
-
-        if (state == STATE_SOLICIT && have_offer && now >= offer_deadline_ms) {
-            state = STATE_REQUEST;
-            have_offer = 0;
-            req_retries = 0;
-            gen_xid(xid);
-            state_start_ms = now;
-            next_tx_ms = now;
-            tx_backoff_ms = 1000;
-            log_msg(&cfg, 1, "Selected ADVERTISE (pref=%d), sending REQUEST", best_offer.preference);
-        } else if (state == STATE_BOUND) {
-            if (!infinite_lease && now >= t1_ms) {
-                state = STATE_RENEW;
-                gen_xid(xid);
-                state_start_ms = now;
-                next_tx_ms = now;
-                tx_backoff_ms = 2000;
-                log_msg(&cfg, 1, "T1 reached, entering RENEW");
-            }
-        } else if (state == STATE_RENEW) {
-            if (now >= t2_ms) {
-                state = STATE_REBIND;
-                gen_xid(xid);
-                state_start_ms = now;
-                next_tx_ms = now;
-                tx_backoff_ms = 2000;
-                log_msg(&cfg, 1, "T2 reached, entering REBIND");
-            }
-        } else if (state == STATE_REBIND) {
-            if (now >= expire_ms) {
-                log_msg(&cfg, 0, "Lease expired, returning to SOLICIT");
-                run_hook(&cfg, "expire", &active_lease, NULL);
-                memset(&active_lease, 0, sizeof(active_lease));
-                state = STATE_SOLICIT;
-                have_offer = 0;
-                gen_xid(xid);
-                state_start_ms = now;
-                next_tx_ms = now;
-                tx_backoff_ms = 1000;
-            }
+        if (g_nl_resync_needed) {
+            perform_nl_resync();
         }
+        uint64_t now = now_boot_ms();
+        process_timers(now);
 
-        if (state != STATE_BOUND && !(state == STATE_SOLICIT && have_offer) && now >= next_tx_ms) {
-            if (state == STATE_REQUEST && req_retries >= MAX_REQUEST_RETRY) {
-                log_msg(&cfg, 0, "REQUEST timed out after %d retries, returning to SOLICIT", req_retries);
-                state = STATE_SOLICIT;
-                have_offer = 0;
-                req_retries = 0;
-                gen_xid(xid);
-                state_start_ms = now;
-                tx_backoff_ms = 1000;
-            }
-
-            uint8_t pkt[512];
-            uint16_t elapsed_cs = dhcp6_elapsed_cs(state_start_ms, now);
-            uint8_t mtype = DHCP6_SOLICIT;
-            const uint8_t *sduid = NULL;
-            size_t sduid_len = 0;
-            const struct in6_addr *req_addr = NULL;
-
-            if (state == STATE_REQUEST) {
-                mtype = DHCP6_REQUEST;
-                sduid = best_offer.server_duid;
-                sduid_len = best_offer.server_duid_len;
-                req_addr = &best_offer.addr;
-                req_retries++;
-            } else if (state == STATE_RENEW) {
-                mtype = DHCP6_RENEW;
-                sduid = active_lease.server_duid;
-                sduid_len = active_lease.server_duid_len;
-                req_addr = &active_lease.addr;
-            } else if (state == STATE_REBIND) {
-                mtype = DHCP6_REBIND;
-                req_addr = &active_lease.addr;
-            }
-
-            size_t plen = dhcp6_build_message(pkt, sizeof(pkt), mtype, xid,
-                                              client_duid, client_duid_len,
-                                              sduid, sduid_len, iaid, req_addr, elapsed_cs);
-            if (plen > 0) {
-                if (send_dhcp6(sock, use_packet, ifindex, &ll_addr, pkt, plen) < 0) {
-                    int new_ifindex = 0;
-                    uint8_t new_mac[6];
-                    unsigned short new_hwtype = 0;
-                    struct in6_addr new_ll;
-                    memset(&new_ll, 0, sizeof(new_ll));
-                    if (get_iface_info(cfg.iface, &new_ifindex, new_mac, &new_hwtype, &new_ll) == 0) {
-                        memcpy(mac, new_mac, sizeof(mac));
-                        hwtype = new_hwtype;
-                        ll_addr = new_ll;
-                        if (new_ifindex != ifindex) {
-                            int new_sock = use_packet
-                                ? open_packet_socket(new_ifindex)
-                                : open_udp_socket(cfg.iface, new_ifindex, &ll_addr);
-                            if (new_sock >= 0) {
-                                close(sock);
-                                sock = new_sock;
-                                ifindex = new_ifindex;
-                                log_msg(&cfg, 0, "Reopened socket on %s (ifindex=%d)", cfg.iface, ifindex);
-                            }
-                        }
-                    }
-                } else {
-                    log_msg(&cfg, 1, "Sent msg_type=%u", mtype);
+        if (g_cfg.oneshot) {
+            int done_oneshot = 0;
+            for (int i = 0; i < g_iface_count; i++) {
+                if (!g_ifaces[i].active || !g_ifaces[i].managed) continue;
+                if (g_ifaces[i].state == STATE_BOUND) {
+                    exit_code = 0;
+                    done_oneshot = 1;
+                    break;
+                }
+                if (g_ifaces[i].state == STATE_DORMANT &&
+                    g_ifaces[i].probe_deadline_ms == 0) {
+                    log_msg(&g_cfg, 0, "%s: no DHCPv6 lease available (DORMANT), exiting oneshot",
+                            g_ifaces[i].name);
+                    exit_code = 4;
+                    done_oneshot = 1;
+                    break;
                 }
             }
-            next_tx_ms = now + tx_backoff_ms;
-            if (tx_backoff_ms < 30000) tx_backoff_ms *= 2;
-        }
-
-        int timeout_ms = 5000;
-        if (!(state == STATE_BOUND && infinite_lease)) {
-            uint64_t next_wake = next_tx_ms;
-            if (state == STATE_BOUND) {
-                next_wake = t1_ms;
-            } else if (state == STATE_SOLICIT && have_offer) {
-                next_wake = offer_deadline_ms;
-            } else if (state == STATE_RENEW && t2_ms < next_wake) {
-                next_wake = t2_ms;
-            } else if (state == STATE_REBIND && expire_ms < next_wake) {
-                next_wake = expire_ms;
+            if (!done_oneshot && g_oneshot_deadline_ms > 0 && now >= g_oneshot_deadline_ms) {
+                log_msg(&g_cfg, 0, "Oneshot timed out waiting for DHCPv6 lease on %s",
+                        g_cfg.single_iface);
+                exit_code = 2;
+                done_oneshot = 1;
             }
-            timeout_ms = (next_wake > now)
-                ? (int)((next_wake - now > 5000ULL) ? 5000ULL : (next_wake - now))
-                : 0;
+            if (done_oneshot) break;
         }
 
-        struct pollfd pfd = { .fd = sock, .events = POLLIN };
-        int pr = poll(&pfd, 1, timeout_ms);
-        if (pr > 0 && (pfd.revents & POLLIN)) {
-            uint8_t rbuf[MAX_PKT_SIZE];
-            ssize_t rlen = recv_dhcp6(sock, use_packet, &ll_addr, rbuf, sizeof(rbuf));
-            if (rlen > 0) {
-                uint8_t rtype = 0;
-                uint8_t rxid[3];
-                struct dhcp6_lease parsed;
-                if (dhcp6_parse_message(rbuf, (size_t)rlen, &rtype, rxid,
-                                        client_duid, client_duid_len, iaid, &parsed) == 0 &&
-                    memcmp(rxid, xid, 3) == 0) {
+        uint64_t next_deadline = compute_next_deadline_ms();
+        arm_timerfd(next_deadline);
 
-                    if ((state == STATE_RENEW || state == STATE_REBIND) &&
-                        rtype == DHCP6_REPLY && parsed.status_code == STATUS_NO_BINDING) {
-                        log_msg(&cfg, 0, "Server returned NoBinding, expiring lease and restarting SOLICIT");
-                        if (!IN6_IS_ADDR_UNSPECIFIED(&active_lease.addr)) {
-                            run_hook(&cfg, "expire", &active_lease, NULL);
-                            memset(&active_lease, 0, sizeof(active_lease));
-                        }
-                        state = STATE_SOLICIT;
-                        have_offer = 0;
-                        gen_xid(xid);
-                        state_start_ms = now_ms();
-                        next_tx_ms = state_start_ms;
-                        tx_backoff_ms = 1000;
-                        continue;
+        if (g_status_dirty) {
+            write_status_json_atomic();
+        }
+
+        struct pollfd pfds[5 + MAX_IFACES];
+        int pmap[5 + MAX_IFACES];
+        nfds_t nfds = 0;
+
+        if (g_sig_fd >= 0) {
+            pfds[nfds] = (struct pollfd){ .fd = g_sig_fd, .events = POLLIN };
+            pmap[nfds++] = -1;
+        }
+        if (g_timer_fd >= 0) {
+            pfds[nfds] = (struct pollfd){ .fd = g_timer_fd, .events = POLLIN };
+            pmap[nfds++] = -2;
+        }
+        if (g_rt_nl_fd >= 0) {
+            pfds[nfds] = (struct pollfd){ .fd = g_rt_nl_fd, .events = POLLIN };
+            pmap[nfds++] = -3;
+        }
+        if (g_ra_fd >= 0) {
+            pfds[nfds] = (struct pollfd){ .fd = g_ra_fd, .events = POLLIN };
+            pmap[nfds++] = -4;
+        }
+        if (g_inotify_fd >= 0) {
+            pfds[nfds] = (struct pollfd){ .fd = g_inotify_fd, .events = POLLIN };
+            pmap[nfds++] = -5;
+        }
+
+        for (int i = 0; i < g_iface_count; i++) {
+            if (g_ifaces[i].active && g_ifaces[i].sock_fd >= 0) {
+                pfds[nfds] = (struct pollfd){ .fd = g_ifaces[i].sock_fd, .events = POLLIN };
+                pmap[nfds++] = i;
+            }
+        }
+
+        /* Infinite wait: wake strictly on netlink, RA, packet, signal, inotify, or timerfd */
+        int pr = poll(pfds, nfds, -1);
+        if (pr < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+
+        for (nfds_t p = 0; p < nfds; p++) {
+            if (!(pfds[p].revents & (POLLIN | POLLERR | POLLHUP))) continue;
+            int tag = pmap[p];
+
+            if (tag == -1) {
+                struct signalfd_siginfo si;
+                while (read(g_sig_fd, &si, sizeof(si)) == (ssize_t)sizeof(si)) {
+                    if (si.ssi_signo == SIGINT || si.ssi_signo == SIGTERM) {
+                        g_running = 0;
+                    } else if (si.ssi_signo == SIGHUP) {
+                        handle_reload_signal(now_boot_ms());
+                    } else if (si.ssi_signo == SIGUSR1) {
+                        detect_udp546_holder(g_meta.udp546_holder, sizeof(g_meta.udp546_holder));
+                        g_status_dirty = 1;
+                    } else if (si.ssi_signo == SIGUSR2) {
+                        handle_force_renew_signal(now_boot_ms());
                     }
-
-                    if (state == STATE_SOLICIT && rtype == DHCP6_ADVERTISE &&
-                        parsed.server_duid_len > 0 &&
-                        parsed.status_code == STATUS_SUCCESS &&
-                        parsed.has_addr && parsed.vlft > 0 &&
-                        !IN6_IS_ADDR_UNSPECIFIED(&parsed.addr)) {
-                        if (!have_offer || parsed.preference > best_offer.preference) {
-                            best_offer = parsed;
-                        }
-                        if (parsed.preference == 255) {
-                            state = STATE_REQUEST;
-                            have_offer = 0;
-                            req_retries = 0;
-                            gen_xid(xid);
-                            state_start_ms = now_ms();
-                            next_tx_ms = state_start_ms;
-                            tx_backoff_ms = 1000;
-                            log_msg(&cfg, 1, "Received ADVERTISE (pref=255), sending REQUEST");
-                        } else if (!have_offer) {
-                            have_offer = 1;
-                            offer_deadline_ms = now_ms() + 500ULL;
-                            log_msg(&cfg, 1, "Received ADVERTISE (pref=%d), collecting offers",
-                                    parsed.preference);
-                        }
-                    } else if ((state == STATE_REQUEST || state == STATE_RENEW ||
-                                state == STATE_REBIND) &&
-                               rtype == DHCP6_REPLY) {
-                        int server_ok = 0;
-                        if (state == STATE_REQUEST) {
-                            server_ok = (parsed.server_duid_len == best_offer.server_duid_len &&
-                                         memcmp(parsed.server_duid, best_offer.server_duid,
-                                                best_offer.server_duid_len) == 0);
-                        } else if (state == STATE_RENEW) {
-                            server_ok = (parsed.server_duid_len == active_lease.server_duid_len &&
-                                         memcmp(parsed.server_duid, active_lease.server_duid,
-                                                active_lease.server_duid_len) == 0);
-                        } else {
-                            server_ok = (parsed.server_duid_len > 0);
-                        }
-                        if (!server_ok) continue;
-
-                        if (parsed.status_code == STATUS_SUCCESS &&
-                            parsed.has_addr && parsed.vlft == 0) {
-                            log_msg(&cfg, 0,
-                                    "Server revoked address (vlft=0), expiring lease and restarting SOLICIT");
-                            if (!IN6_IS_ADDR_UNSPECIFIED(&active_lease.addr)) {
-                                run_hook(&cfg, "expire", &active_lease, NULL);
-                                memset(&active_lease, 0, sizeof(active_lease));
-                            }
-                            state = STATE_SOLICIT;
-                            have_offer = 0;
-                            gen_xid(xid);
-                            state_start_ms = now_ms();
-                            next_tx_ms = state_start_ms;
-                            tx_backoff_ms = 1000;
-                            continue;
-                        }
-
-                        if (parsed.status_code == STATUS_SUCCESS &&
-                            parsed.has_addr && parsed.vlft > 0 &&
-                            !IN6_IS_ADDR_UNSPECIFIED(&parsed.addr)) {
-                            const char *ev = (state == STATE_RENEW) ? "renew" :
-                                             (state == STATE_REBIND) ? "rebind" : "bound";
-                            uint32_t plft, vlft, t1, t2;
-                            dhcp6_compute_timers(parsed.plft, parsed.vlft, parsed.t1, parsed.t2,
-                                                 &plft, &vlft, &t1, &t2);
-                            parsed.plft = plft;
-                            parsed.vlft = vlft;
-                            parsed.t1 = t1;
-                            parsed.t2 = t2;
-
-                            struct in6_addr old_addr;
-                            int has_old = 0;
-                            if (!IN6_IS_ADDR_UNSPECIFIED(&active_lease.addr) &&
-                                memcmp(&active_lease.addr, &parsed.addr, sizeof(struct in6_addr)) != 0) {
-                                old_addr = active_lease.addr;
-                                has_old = 1;
-                            } else if (parsed.has_revoked_addr &&
-                                       memcmp(&parsed.revoked_addr, &parsed.addr, sizeof(struct in6_addr)) != 0) {
-                                old_addr = parsed.revoked_addr;
-                                has_old = 1;
-                            }
-
-                            active_lease = parsed;
-
-                            now = now_ms();
-                            infinite_lease = (vlft == DHCP6_INFINITY);
-                            if (!infinite_lease) {
-                                t1_ms = now + (uint64_t)t1 * 1000ULL;
-                                t2_ms = now + (uint64_t)t2 * 1000ULL;
-                                expire_ms = now + (uint64_t)vlft * 1000ULL;
-                            }
-                            state = STATE_BOUND;
-
-                            char astr[INET6_ADDRSTRLEN];
-                            inet_ntop(AF_INET6, &active_lease.addr, astr, sizeof(astr));
-                            log_msg(&cfg, 0, "Lease %s: %s (plft=%us, vlft=%us, t1=%us, t2=%us)",
-                                    ev, astr, plft, vlft, t1, t2);
-                            run_hook(&cfg, ev, &active_lease, has_old ? &old_addr : NULL);
-                            if (cfg.oneshot) break;
-                        }
-                    }
+                }
+            } else if (tag == -2) {
+                uint64_t expirations = 0;
+                ssize_t tr = read(g_timer_fd, &expirations, sizeof(expirations));
+                (void)tr;
+            } else if (tag == -3) {
+                drain_rt_netlink(0);
+            } else if (tag == -4) {
+                drain_ra_socket();
+            } else if (tag == -5) {
+                uint8_t ibuf[1024];
+                ssize_t ir = read(g_inotify_fd, ibuf, sizeof(ibuf));
+                (void)ir;
+                if (check_mod_disable_flags(g_cfg.mod_dir)) {
+                    log_msg(&g_cfg, 0, "Module disabled/removed flag detected, exiting");
+                    g_running = 0;
+                }
+            } else if (tag >= 0 && tag < g_iface_count) {
+                if (g_ifaces[tag].active && g_ifaces[tag].sock_fd >= 0) {
+                    handle_dhcp6_rx(&g_ifaces[tag]);
                 }
             }
         }
     }
 
-    if (state == STATE_BOUND || state == STATE_RENEW || state == STATE_REBIND) {
-        if (!cfg.oneshot && !IN6_IS_ADDR_UNSPECIFIED(&active_lease.addr)) {
-            uint8_t pkt[512];
-            gen_xid(xid);
-            size_t plen = dhcp6_build_message(pkt, sizeof(pkt), DHCP6_RELEASE, xid,
-                                              client_duid, client_duid_len,
-                                              active_lease.server_duid, active_lease.server_duid_len,
-                                              iaid, &active_lease.addr, 0);
-            if (plen > 0) send_dhcp6(sock, use_packet, ifindex, &ll_addr, pkt, plen);
-            run_hook(&cfg, "release", &active_lease, NULL);
+    if (!g_cfg.oneshot) {
+        for (int i = 0; i < g_iface_count; i++) {
+            if (g_ifaces[i].active) {
+                stop_iface_state(&g_ifaces[i], 1);
+            }
         }
+        apply_captive_portal_setting(&g_cfg, 0);
+        g_meta.running = 0;
+        write_status_json_atomic();
     }
 
-    close(sock);
-    remove_own_pidfile(cfg.pid_file);
-    return 0;
+    if (g_rt_nl_fd >= 0) close(g_rt_nl_fd);
+    if (g_ra_fd >= 0) close(g_ra_fd);
+    if (g_sig_fd >= 0) close(g_sig_fd);
+    if (g_timer_fd >= 0) close(g_timer_fd);
+    if (g_inotify_fd >= 0) close(g_inotify_fd);
+    remove_own_pidfile(g_cfg.pid_file);
+    return exit_code;
 }
-#endif
