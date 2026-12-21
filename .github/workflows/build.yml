@@ -3,6 +3,8 @@ name: Build Android DHCPv6 NG Module
 on:
   push:
     branches: [ main ]
+  pull_request:
+    branches: [ main ]
   workflow_dispatch:
 
 jobs:
@@ -16,7 +18,7 @@ jobs:
           make test
           make test-san
 
-      - name: Lint shell scripts
+      - name: Lint shell scripts & WebUI JS
         run: |
           sh -n module/customize.sh module/service.sh module/action.sh module/uninstall.sh \
             module/scripts/dhcp6_ctl.sh module/scripts/dhcp6_dns.sh \
@@ -24,6 +26,9 @@ jobs:
           if command -v shellcheck >/dev/null 2>&1; then
             shellcheck -S error module/service.sh module/action.sh module/uninstall.sh \
               module/scripts/dhcp6_ctl.sh module/scripts/dhcp6_dns.sh
+          fi
+          if command -v node >/dev/null 2>&1; then
+            node --check module/webroot/app.js
           fi
 
       - name: Setup Android NDK

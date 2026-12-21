@@ -432,6 +432,127 @@ int dhcp6_parse_ra(const uint8_t *buf, size_t len, const struct in6_addr *src_ll
     return 0;
 }
 
+int dhcp6_update_ra_state(struct dhcp6_iface *ifp, const struct dhcp6_ra_info *new_ra,
+                          uint64_t now_ms) {
+    if (!ifp || !new_ra) return 0;
+
+    int had_default_router = 0;
+    for (int i = 0; i < MAX_RA_ROUTERS; i++) {
+        struct dhcp6_ra_router *r = &ifp->ra_routers[i];
+        if (r->active && r->expires_ms > 0 && now_ms >= r->expires_ms) {
+            r->active = 0;
+        }
+        if (r->active) {
+            had_default_router = 1;
+        }
+    }
+
+    int match_idx = -1;
+    for (int i = 0; i < MAX_RA_ROUTERS; i++) {
+        if (ifp->ra_routers[i].active &&
+            memcmp(&ifp->ra_routers[i].ll, &new_ra->router_ll, sizeof(struct in6_addr)) == 0) {
+            match_idx = i;
+            break;
+        }
+    }
+
+    int trigger_confirm = 0;
+    int stepped_down = 0;
+
+    if (new_ra->router_lifetime == 0) {
+        /* RFC 4861: non-default router (e.g. Thread BR) or default router step-down */
+        if (match_idx >= 0) {
+            ifp->ra_routers[match_idx].active = 0;
+            stepped_down = 1;
+        }
+    } else {
+        uint64_t exp_ms = now_ms + (uint64_t)new_ra->router_lifetime * 1000ULL;
+        if (match_idx >= 0) {
+            struct dhcp6_ra_router *r = &ifp->ra_routers[match_idx];
+            r->lifetime = new_ra->router_lifetime;
+            r->m_flag = new_ra->m_flag;
+            r->o_flag = new_ra->o_flag;
+            r->a_flag = new_ra->a_flag;
+            r->has_rdnss = new_ra->has_rdnss;
+            r->expires_ms = exp_ms;
+            r->last_seen_epoch = new_ra->last_seen_epoch;
+        } else {
+            if (had_default_router) {
+                trigger_confirm = 1;
+            }
+            int slot = -1;
+            for (int i = 0; i < MAX_RA_ROUTERS; i++) {
+                if (!ifp->ra_routers[i].active) {
+                    slot = i;
+                    break;
+                }
+            }
+            if (slot < 0) {
+                slot = 0;
+                for (int i = 1; i < MAX_RA_ROUTERS; i++) {
+                    if (ifp->ra_routers[i].expires_ms < ifp->ra_routers[slot].expires_ms) {
+                        slot = i;
+                    }
+                }
+            }
+            struct dhcp6_ra_router *r = &ifp->ra_routers[slot];
+            memset(r, 0, sizeof(*r));
+            r->active = 1;
+            r->ll = new_ra->router_ll;
+            r->lifetime = new_ra->router_lifetime;
+            r->m_flag = new_ra->m_flag;
+            r->o_flag = new_ra->o_flag;
+            r->a_flag = new_ra->a_flag;
+            r->has_rdnss = new_ra->has_rdnss;
+            r->expires_ms = exp_ms;
+            r->last_seen_epoch = new_ra->last_seen_epoch;
+        }
+    }
+
+    struct dhcp6_ra_info agg;
+    memset(&agg, 0, sizeof(agg));
+    agg.received = 1;
+    agg.last_seen_epoch = new_ra->last_seen_epoch;
+    agg.last_seen_ms = now_ms;
+
+    int best_idx = -1;
+    int keep_idx = -1;
+    for (int i = 0; i < MAX_RA_ROUTERS; i++) {
+        const struct dhcp6_ra_router *r = &ifp->ra_routers[i];
+        if (!r->active) continue;
+        agg.m_flag |= r->m_flag;
+        agg.o_flag |= r->o_flag;
+        agg.a_flag |= r->a_flag;
+        agg.has_rdnss |= r->has_rdnss;
+        if (best_idx < 0 || r->lifetime > ifp->ra_routers[best_idx].lifetime) {
+            best_idx = i;
+        }
+        if (ifp->ra.received && ifp->ra.router_lifetime > 0 &&
+            memcmp(&r->ll, &ifp->ra.router_ll, sizeof(struct in6_addr)) == 0) {
+            keep_idx = i;
+        }
+    }
+
+    if (best_idx >= 0) {
+        int pick = (keep_idx >= 0) ? keep_idx : best_idx;
+        agg.router_ll = ifp->ra_routers[pick].ll;
+        agg.router_lifetime = ifp->ra_routers[pick].lifetime;
+    } else if (stepped_down) {
+        agg.m_flag = new_ra->m_flag;
+        agg.o_flag = new_ra->o_flag;
+        agg.a_flag = new_ra->a_flag;
+        agg.has_rdnss = new_ra->has_rdnss;
+    } else if (new_ra->router_lifetime == 0) {
+        agg.m_flag = ifp->ra.m_flag | new_ra->m_flag;
+        agg.o_flag = ifp->ra.o_flag | new_ra->o_flag;
+        agg.a_flag = ifp->ra.a_flag | new_ra->a_flag;
+        agg.has_rdnss = ifp->ra.has_rdnss | new_ra->has_rdnss;
+    }
+
+    ifp->ra = agg;
+    return trigger_confirm;
+}
+
 enum if_role dhcp6_classify_iface_role(const char *name, unsigned short arptype,
                                        unsigned int flags, int has_wireless,
                                        int nl80211_iftype) {
@@ -551,15 +672,21 @@ enum net_mode dhcp6_detect_network_mode(const struct dhcp6_iface *ifp) {
                        !IN6_IS_ADDR_UNSPECIFIED(&ifp->active_lease.addr)));
     int has_slaac = (ifp->slaac_count > 0 || (ifp->ra.received && ifp->ra.a_flag));
 
-    if (has_dhcpv6 || (ifp->ra.received && ifp->ra.m_flag)) {
+    if (has_dhcpv6) {
         return has_slaac ? NET_MODE_SLAAC_DHCP6 : NET_MODE_DHCP6_ONLY;
     }
 
     if (has_slaac) {
+        if (ifp->ra.received && ifp->ra.m_flag &&
+            (ifp->state == STATE_SOLICIT || ifp->state == STATE_REQUEST ||
+             ifp->state == STATE_CONFIRM)) {
+            return NET_MODE_SLAAC_PROBING;
+        }
         return NET_MODE_SLAAC_ONLY;
     }
 
-    if (ifp->has_ipv4 && (ifp->ra.received || ifp->state == STATE_DORMANT ||
+    if (ifp->has_ipv4 && (ifp->state == STATE_DORMANT ||
+                          (ifp->ra.received && !ifp->ra.m_flag) ||
                           (ifp->rs_sent && ifp->probe_attempts > 0))) {
         return NET_MODE_IPV4_ONLY;
     }
@@ -594,11 +721,12 @@ const char *dhcp6_state_str(enum client_state state) {
 
 const char *dhcp6_net_mode_str(enum net_mode mode) {
     switch (mode) {
-        case NET_MODE_IPV4_ONLY:   return "ipv4_only";
-        case NET_MODE_SLAAC_ONLY:  return "slaac_only";
-        case NET_MODE_DHCP6_ONLY:  return "dhcpv6_only";
-        case NET_MODE_SLAAC_DHCP6: return "slaac_dhcpv6";
-        default:                   return "detecting";
+        case NET_MODE_IPV4_ONLY:     return "ipv4_only";
+        case NET_MODE_SLAAC_ONLY:    return "slaac_only";
+        case NET_MODE_SLAAC_PROBING: return "slaac_probing";
+        case NET_MODE_DHCP6_ONLY:    return "dhcpv6_only";
+        case NET_MODE_SLAAC_DHCP6:   return "slaac_dhcpv6";
+        default:                     return "detecting";
     }
 }
 
@@ -622,26 +750,68 @@ static void jw_raw(struct json_writer *jw, const char *fmt, ...) {
     jw->len += (size_t)n;
 }
 
+static size_t utf8_valid_seq_len(const unsigned char *p) {
+    unsigned char c0 = p[0];
+    if (c0 >= 0xC2U && c0 <= 0xDFU) {
+        if ((p[1] & 0xC0U) == 0x80U) return 2U;
+    } else if (c0 >= 0xE0U && c0 <= 0xEFU) {
+        unsigned char c1 = p[1];
+        if ((c1 & 0xC0U) == 0x80U && (p[2] & 0xC0U) == 0x80U &&
+            !(c0 == 0xE0U && c1 < 0xA0U) &&
+            !(c0 == 0xEDU && c1 >= 0xA0U)) {
+            return 3U;
+        }
+    } else if (c0 >= 0xF0U && c0 <= 0xF4U) {
+        unsigned char c1 = p[1];
+        if ((c1 & 0xC0U) == 0x80U && (p[2] & 0xC0U) == 0x80U &&
+            (p[3] & 0xC0U) == 0x80U &&
+            !(c0 == 0xF0U && c1 < 0x90U) &&
+            !(c0 == 0xF4U && c1 >= 0x90U)) {
+            return 4U;
+        }
+    }
+    return 0U;
+}
+
 static void jw_str(struct json_writer *jw, const char *s) {
     jw_raw(jw, "\"");
     if (s) {
-        for (const unsigned char *p = (const unsigned char *)s; *p && !jw->overflow; p++) {
+        const unsigned char *p = (const unsigned char *)s;
+        while (*p && !jw->overflow) {
             unsigned char c = *p;
-            switch (c) {
-                case '\"': jw_raw(jw, "\\\""); break;
-                case '\\': jw_raw(jw, "\\\\"); break;
-                case '\b': jw_raw(jw, "\\b"); break;
-                case '\f': jw_raw(jw, "\\f"); break;
-                case '\n': jw_raw(jw, "\\n"); break;
-                case '\r': jw_raw(jw, "\\r"); break;
-                case '\t': jw_raw(jw, "\\t"); break;
-                default:
-                    if (c < 0x20U) {
-                        jw_raw(jw, "\\u%04x", (unsigned int)c);
-                    } else {
-                        jw_raw(jw, "%c", (char)c);
+            if (c < 0x80U) {
+                switch (c) {
+                    case '\"': jw_raw(jw, "\\\""); break;
+                    case '\\': jw_raw(jw, "\\\\"); break;
+                    case '\b': jw_raw(jw, "\\b"); break;
+                    case '\f': jw_raw(jw, "\\f"); break;
+                    case '\n': jw_raw(jw, "\\n"); break;
+                    case '\r': jw_raw(jw, "\\r"); break;
+                    case '\t': jw_raw(jw, "\\t"); break;
+                    default:
+                        if (c < 0x20U) {
+                            jw_raw(jw, "\\u%04x", (unsigned int)c);
+                        } else {
+                            jw_raw(jw, "%c", (char)c);
+                        }
+                        break;
+                }
+                p++;
+            } else {
+                size_t ulen = utf8_valid_seq_len(p);
+                if (ulen > 0) {
+                    if (jw->cap - jw->len <= ulen) {
+                        jw->overflow = 1;
+                        return;
                     }
-                    break;
+                    memcpy(jw->buf + jw->len, p, ulen);
+                    jw->len += ulen;
+                    jw->buf[jw->len] = '\0';
+                    p += ulen;
+                } else {
+                    jw_raw(jw, "\\ufffd");
+                    p++;
+                }
             }
         }
     }

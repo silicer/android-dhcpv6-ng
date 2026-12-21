@@ -1,0 +1,214 @@
+name: Release Android DHCPv6 NG Module
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (defaults to version in module/module.prop)"
+        required: false
+        type: string
+      draft:
+        description: "Create as draft release"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Validate version & tag consistency
+        id: meta
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+
+          PROP_VERSION="$(sed -n 's/^version=//p' module/module.prop | head -n 1 | tr -d '\r')"
+          PROP_CODE="$(sed -n 's/^versionCode=//p' module/module.prop | head -n 1 | tr -d '\r')"
+          HEADER_VERSION="$(sed -n 's/^#define DHCP6NA_VERSION "\([^"]*\)"/\1/p' src/dhcp6.h | head -n 1 | tr -d '\r')"
+
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            TAG="${GITHUB_REF_NAME}"
+          elif [ -n "${INPUT_TAG}" ]; then
+            TAG="${INPUT_TAG}"
+          else
+            TAG="${PROP_VERSION}"
+          fi
+
+          if ! printf '%s\n' "${TAG}" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
+            echo "Error: invalid tag format '${TAG}' (expected vMAJOR.MINOR.PATCH[-prerelease])" >&2
+            exit 1
+          fi
+
+          if [ "${PROP_VERSION}" != "${TAG}" ]; then
+            echo "Error: module.prop version '${PROP_VERSION}' does not match tag '${TAG}'" >&2
+            exit 1
+          fi
+
+          if [ "v${HEADER_VERSION}" != "${PROP_VERSION}" ]; then
+            echo "Error: src/dhcp6.h DHCP6NA_VERSION '${HEADER_VERSION}' does not match module.prop version '${PROP_VERSION}'" >&2
+            exit 1
+          fi
+
+          if ! printf '%s\n' "${PROP_CODE}" | grep -Eq '^[0-9]+$'; then
+            echo "Error: module.prop versionCode '${PROP_CODE}' must be an integer" >&2
+            exit 1
+          fi
+
+          case "${TAG}" in
+            *-*) IS_PRERELEASE="true" ;;
+            *)   IS_PRERELEASE="false" ;;
+          esac
+
+          ZIP_NAME="dhcpv6-client-ng-${TAG}.zip"
+
+          {
+            echo "tag=${TAG}"
+            echo "version_code=${PROP_CODE}"
+            echo "is_prerelease=${IS_PRERELEASE}"
+            echo "zip_name=${ZIP_NAME}"
+          } >> "${GITHUB_OUTPUT}"
+
+      - name: Run unit tests & sanitizer checks
+        run: |
+          make test
+          make test-san
+
+      - name: Lint shell scripts & WebUI JS
+        run: |
+          sh -n module/customize.sh module/service.sh module/action.sh module/uninstall.sh \
+            module/scripts/dhcp6_ctl.sh module/scripts/dhcp6_dns.sh \
+            module/META-INF/com/google/android/update-binary
+          if command -v shellcheck >/dev/null 2>&1; then
+            shellcheck -S error module/service.sh module/action.sh module/uninstall.sh \
+              module/scripts/dhcp6_ctl.sh module/scripts/dhcp6_dns.sh
+          fi
+          if command -v node >/dev/null 2>&1; then
+            node --check module/webroot/app.js
+          fi
+
+      - name: Setup Android NDK
+        uses: nttld/setup-ndk@v1
+        id: setup-ndk
+        with:
+          ndk-version: r27c
+
+      - name: Build release artifacts, changelog, and update.json
+        env:
+          ANDROID_NDK_HOME: ${{ steps.setup-ndk.outputs.ndk-path }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          VERSION_CODE: ${{ steps.meta.outputs.version_code }}
+          ZIP_NAME: ${{ steps.meta.outputs.zip_name }}
+        run: |
+          set -euo pipefail
+
+          # Ensure updateJson matches the publishing repository (safe for forks)
+          UPDATE_URL="https://github.com/${GITHUB_REPOSITORY}/releases/latest/download/update.json"
+          python3 - "${UPDATE_URL}" <<'PY'
+          import pathlib, sys
+          url = sys.argv[1]
+          path = pathlib.Path("module/module.prop")
+          lines = path.read_text(encoding="utf-8").splitlines()
+          updated = False
+          out = []
+          for line in lines:
+              if line.startswith("updateJson="):
+                  out.append(f"updateJson={url}")
+                  updated = True
+              else:
+                  out.append(line)
+          if not updated:
+              out.append(f"updateJson={url}")
+          path.write_text("\n".join(out) + "\n", encoding="utf-8")
+          PY
+
+          make android
+          make zip
+
+          cp -f dist/dhcpv6-client-ng.zip "dist/${ZIP_NAME}"
+          (cd dist && sha256sum "${ZIP_NAME}" > "${ZIP_NAME}.sha256")
+          CHECKSUM="$(cat "dist/${ZIP_NAME}.sha256")"
+
+          if git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null 2>&1; then
+            TARGET_REF="${TAG}"
+          else
+            TARGET_REF="HEAD"
+          fi
+          PREV_TAG="$(git describe --tags --abbrev=0 --match "v*" "${TARGET_REF}^" 2>/dev/null || true)"
+
+          {
+            echo "# DHCPv6 Client NG ${TAG}"
+            echo ""
+            if git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null 2>&1 && \
+               [ "$(git cat-file -t "refs/tags/${TAG}")" = "tag" ]; then
+              TAG_BODY="$(git for-each-ref "refs/tags/${TAG}" --format='%(contents)')"
+              if [ -n "${TAG_BODY}" ]; then
+                printf '%s\n\n' "${TAG_BODY}"
+              fi
+            fi
+
+            echo "## Changes"
+            if [ -n "${PREV_TAG}" ]; then
+              git log --no-merges --pretty=format:"- %s (\`%h\`)" "${PREV_TAG}..${TARGET_REF}"
+            else
+              git log --no-merges --pretty=format:"- %s (\`%h\`)" "${TARGET_REF}"
+            fi
+            echo ""
+            echo ""
+
+            echo "## Checksums (SHA-256)"
+            echo '```text'
+            echo "${CHECKSUM}"
+            echo '```'
+            if [ -n "${PREV_TAG}" ]; then
+              echo ""
+              echo "**Full Changelog**: https://github.com/${GITHUB_REPOSITORY}/compare/${PREV_TAG}...${TAG}"
+            fi
+          } > dist/changelog.md
+
+          python3 - <<'PY'
+          import json, os, pathlib
+          repo = os.environ["GITHUB_REPOSITORY"]
+          tag = os.environ["TAG"]
+          version_code = int(os.environ["VERSION_CODE"])
+          zip_name = os.environ["ZIP_NAME"]
+          data = {
+              "version": tag,
+              "versionCode": version_code,
+              "zipUrl": f"https://github.com/{repo}/releases/download/{tag}/{zip_name}",
+              "changelog": f"https://github.com/{repo}/releases/download/{tag}/changelog.md",
+          }
+          pathlib.Path("dist/update.json").write_text(
+              json.dumps(data, indent=2) + "\n", encoding="utf-8"
+          )
+          PY
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: DHCPv6 Client NG ${{ steps.meta.outputs.tag }}
+          body_path: dist/changelog.md
+          draft: ${{ inputs.draft || false }}
+          prerelease: ${{ steps.meta.outputs.is_prerelease == 'true' }}
+          fail_on_unmatched_files: true
+          files: |
+            dist/${{ steps.meta.outputs.zip_name }}
+            dist/${{ steps.meta.outputs.zip_name }}.sha256
+            dist/changelog.md
+            dist/update.json

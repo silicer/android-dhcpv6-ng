@@ -457,7 +457,8 @@ int nl_find_android_table(const char *iface, int ifindex) {
 
 int nl_check_and_sync_default_route(int ifindex, int table_id,
                                     const struct in6_addr *ra_gw,
-                                    int *out_route_ok) {
+                                    int *out_route_ok,
+                                    int *out_own_route) {
     if (out_route_ok) *out_route_ok = 0;
     if (ifindex <= 0 || table_id <= 0) return -1;
 
@@ -480,10 +481,14 @@ int nl_check_and_sync_default_route(int ifindex, int table_id,
         return -1;
     }
 
-    int has_table_default = 0;
+    int has_foreign_default = 0;
+    int has_own_default = 0;
+    struct in6_addr own_gw;
+    memset(&own_gw, 0, sizeof(own_gw));
     int has_main_gw = 0;
     struct in6_addr main_gw;
     memset(&main_gw, 0, sizeof(main_gw));
+    int scan_ok = 0;
 
     uint8_t buf[16384];
     int done = 0;
@@ -499,7 +504,12 @@ int nl_check_and_sync_default_route(int ifindex, int table_id,
             if (hdr.nlmsg_len < sizeof(struct nlmsghdr) || hdr.nlmsg_len > rem) break;
 
             if (hdr.nlmsg_seq == req.nlh.nlmsg_seq) {
-                if (hdr.nlmsg_type == NLMSG_DONE || hdr.nlmsg_type == NLMSG_ERROR) {
+                if (hdr.nlmsg_type == NLMSG_DONE) {
+                    scan_ok = 1;
+                    done = 1;
+                    break;
+                }
+                if (hdr.nlmsg_type == NLMSG_ERROR) {
                     done = 1;
                     break;
                 }
@@ -544,8 +554,15 @@ int nl_check_and_sync_default_route(int ifindex, int table_id,
 
                     if (rtm.rtm_dst_len == 0 && rtm.rtm_type == RTN_UNICAST && oif == ifindex) {
                         if (tbl == (uint32_t)table_id) {
-                            has_table_default = 1;
-                        } else if (tbl == RT_TABLE_MAIN && has_gw && !has_main_gw) {
+                            if (rtm.rtm_protocol == RTPROT_DHCP6NA) {
+                                has_own_default = 1;
+                                if (has_gw) own_gw = gw;
+                            } else {
+                                has_foreign_default = 1;
+                            }
+                        } else if (tbl == RT_TABLE_MAIN &&
+                                   rtm.rtm_protocol != RTPROT_DHCP6NA &&
+                                   has_gw && !has_main_gw) {
                             main_gw = gw;
                             has_main_gw = 1;
                         }
@@ -559,17 +576,30 @@ int nl_check_and_sync_default_route(int ifindex, int table_id,
         }
     }
 
-    if (has_table_default) {
-        if (out_route_ok) *out_route_ok = 1;
-        close(fd);
-        return 0;
-    }
-
     const struct in6_addr *use_gw = NULL;
     if (ra_gw && !IN6_IS_ADDR_UNSPECIFIED(ra_gw)) {
         use_gw = ra_gw;
     } else if (has_main_gw && !IN6_IS_ADDR_UNSPECIFIED(&main_gw)) {
         use_gw = &main_gw;
+    }
+
+    if (has_foreign_default) {
+        if (out_route_ok) *out_route_ok = 1;
+        if (out_own_route) *out_own_route = has_own_default;
+        close(fd);
+        return 0;
+    }
+
+    if (has_own_default) {
+        if (out_own_route) *out_own_route = 1;
+        if (!use_gw || memcmp(&own_gw, use_gw, sizeof(struct in6_addr)) == 0) {
+            if (out_route_ok) *out_route_ok = 1;
+            close(fd);
+            return 0;
+        }
+        /* Fall through to update our route's gateway with NLM_F_REPLACE */
+    } else if (scan_ok && out_own_route) {
+        *out_own_route = 0;
     }
 
     if (!use_gw) {
@@ -589,7 +619,7 @@ int nl_check_and_sync_default_route(int ifindex, int table_id,
 
     rtm->rtm_family = AF_INET6;
     rtm->rtm_table = RT_TABLE_UNSPEC;
-    rtm->rtm_protocol = RTPROT_BOOT;
+    rtm->rtm_protocol = RTPROT_DHCP6NA;
     rtm->rtm_scope = RT_SCOPE_UNIVERSE;
     rtm->rtm_type = RTN_UNICAST;
 
@@ -606,9 +636,49 @@ int nl_check_and_sync_default_route(int ifindex, int table_id,
     close(fd);
     if (rc == 0) {
         if (out_route_ok) *out_route_ok = 1;
+        if (out_own_route) *out_own_route = 1;
         return 1;
     }
     return -1;
+}
+
+int nl_remove_own_default_route(int ifindex, int table_id) {
+    if (ifindex <= 0 || table_id <= 0) return -1;
+
+    int fd = open_nl_req_socket(NETLINK_ROUTE);
+    if (fd < 0) return -1;
+
+    uint8_t rbuf[256];
+    memset(rbuf, 0, sizeof(rbuf));
+    struct nlmsghdr *nlh = (struct nlmsghdr *)rbuf;
+    struct rtmsg *rtm = (struct rtmsg *)NLMSG_DATA(nlh);
+
+    nlh->nlmsg_len = NLMSG_LENGTH(sizeof(*rtm));
+    nlh->nlmsg_type = RTM_DELROUTE;
+    nlh->nlmsg_flags = NLM_F_REQUEST | NLM_F_ACK;
+    nlh->nlmsg_seq = next_nl_seq();
+
+    rtm->rtm_family = AF_INET6;
+    rtm->rtm_dst_len = 0;
+    rtm->rtm_table = RT_TABLE_UNSPEC;
+    rtm->rtm_protocol = RTPROT_DHCP6NA;
+    rtm->rtm_scope = RT_SCOPE_UNIVERSE;
+    rtm->rtm_type = RTN_UNICAST;
+
+    uint32_t tbl32 = (uint32_t)table_id;
+    uint32_t oif32 = (uint32_t)ifindex;
+    if (add_rtattr(nlh, sizeof(rbuf), RTA_TABLE, &tbl32, sizeof(tbl32)) < 0 ||
+        add_rtattr(nlh, sizeof(rbuf), RTA_OIF, &oif32, sizeof(oif32)) < 0) {
+        close(fd);
+        return -1;
+    }
+
+    int rc = nl_talk_ack(fd, nlh);
+    if (rc < 0 && errno == ESRCH) {
+        rc = 0;
+    }
+    close(fd);
+    return rc;
 }
 
 static uint16_t resolve_nl80211_family(int fd) {

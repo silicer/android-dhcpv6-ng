@@ -63,7 +63,7 @@ The resulting flashable package is written to `dist/dhcpv6-client-ng.zip` (dynam
 - `MODE="raw"`: default `AF_PACKET` + BPF bypass; set to `auto` to try standard UDP/546 first and fall back automatically.
 - `PROBE_WHEN_M0="once"`: when RA `M=0`, probe quickly for at most 4 seconds and then go quiet; set to `strict` to send strictly zero probe packets.
 - `SYNC_ANDROID_ROUTE="1"`: automatically sync the default route in the interface's dedicated policy routing table.
-- `DNS_MODE="auto"`: enables port 53 redirection only when there is no IPv4 and no RA RDNSS (supports `auto` / `always` / `off`).
+- `DNS_MODE="auto"`: enables port 53 redirection only when there is no IPv4 and no RA RDNSS (supports `auto` / `always` / `off`). Note: on extreme IPv6-only networks with neither IPv4 nor RA RDNSS, Android `IpClient` requires a static/placeholder IPv6 DNS in Wi-Fi settings to complete provisioning and emit port 53 packets for `ip6tables` DNAT to redirect.
 - `DISABLE_CAPTIVE_PORTAL="0"`: on IPv6-only networks without SLAAC, set to `1` to avoid false offline detection by the system.
 - `VERBOSE="0"`: set to `1` to output verbose debug logs.
 

@@ -515,16 +515,111 @@ static void test_detect_network_mode(void) {
     ifp.state = STATE_DORMANT;
     assert(dhcp6_detect_network_mode(&ifp) == NET_MODE_IPV4_ONLY);
 
+    /* M=0, A=1 => SLAAC only */
     ifp.ra.received = 1;
     ifp.ra.a_flag = 1;
     assert(dhcp6_detect_network_mode(&ifp) == NET_MODE_SLAAC_ONLY);
 
-    ifp.ra.a_flag = 0;
+    /* M=1, A=1 while actively probing without a bound lease => SLAAC_PROBING */
     ifp.ra.m_flag = 1;
+    ifp.state = STATE_SOLICIT;
+    assert(dhcp6_detect_network_mode(&ifp) == NET_MODE_SLAAC_PROBING);
+
+    /* M=1, A=1 after entering DORMANT with no DHCPv6 server => SLAAC_ONLY */
+    ifp.state = STATE_DORMANT;
+    assert(dhcp6_detect_network_mode(&ifp) == NET_MODE_SLAAC_ONLY);
+
+    /* M=1, A=0 while still detecting/soliciting without lease => not yet DHCP6_ONLY */
+    ifp.ra.a_flag = 0;
+    ifp.state = STATE_SOLICIT;
+    assert(dhcp6_detect_network_mode(&ifp) == NET_MODE_DETECTING);
+
+    /* Bound valid /128 lease without SLAAC => DHCP6_ONLY */
+    ifp.state = STATE_BOUND;
+    ifp.active_lease.has_addr = 1;
+    inet_pton(AF_INET6, "2001:db8::42", &ifp.active_lease.addr);
     assert(dhcp6_detect_network_mode(&ifp) == NET_MODE_DHCP6_ONLY);
 
+    /* Bound valid /128 lease with SLAAC => SLAAC_DHCP6 */
     ifp.slaac_count = 1;
     assert(dhcp6_detect_network_mode(&ifp) == NET_MODE_SLAAC_DHCP6);
+}
+
+static void test_update_ra_state(void) {
+    struct dhcp6_iface ifp;
+    memset(&ifp, 0, sizeof(ifp));
+
+    struct in6_addr r1, r2, thread_br;
+    inet_pton(AF_INET6, "fe80::1", &r1);
+    inet_pton(AF_INET6, "fe80::2", &r2);
+    inet_pton(AF_INET6, "fe80::99", &thread_br);
+
+    /* 1) Primary default router fe80::1 */
+    struct dhcp6_ra_info ra1;
+    memset(&ra1, 0, sizeof(ra1));
+    ra1.received = 1;
+    ra1.m_flag = 1;
+    ra1.a_flag = 1;
+    ra1.has_rdnss = 1;
+    ra1.router_lifetime = 1800;
+    ra1.router_ll = r1;
+    ra1.last_seen_epoch = 1000;
+    assert(dhcp6_update_ra_state(&ifp, &ra1, 1000ULL) == 0);
+    assert(ifp.ra.received == 1);
+    assert(memcmp(&ifp.ra.router_ll, &r1, 16) == 0);
+    assert(ifp.ra.router_lifetime == 1800);
+    assert(ifp.ra.m_flag == 1 && ifp.ra.a_flag == 1 && ifp.ra.has_rdnss == 1);
+
+    /* 2) Non-default router (Thread BR, lifetime=0) must not hijack gw or clear flags */
+    struct dhcp6_ra_info ra_br;
+    memset(&ra_br, 0, sizeof(ra_br));
+    ra_br.received = 1;
+    ra_br.router_lifetime = 0;
+    ra_br.router_ll = thread_br;
+    ra_br.last_seen_epoch = 1010;
+    assert(dhcp6_update_ra_state(&ifp, &ra_br, 11000ULL) == 0);
+    assert(memcmp(&ifp.ra.router_ll, &r1, 16) == 0);
+    assert(ifp.ra.router_lifetime == 1800);
+    assert(ifp.ra.m_flag == 1 && ifp.ra.a_flag == 1 && ifp.ra.has_rdnss == 1);
+
+    /* 3) Second active VRRP router triggers CONFIRM once, then alternates stably */
+    struct dhcp6_ra_info ra2;
+    memset(&ra2, 0, sizeof(ra2));
+    ra2.received = 1;
+    ra2.m_flag = 1;
+    ra2.a_flag = 1;
+    ra2.has_rdnss = 1;
+    ra2.router_lifetime = 1800;
+    ra2.router_ll = r2;
+    ra2.last_seen_epoch = 1020;
+    assert(dhcp6_update_ra_state(&ifp, &ra2, 21000ULL) == 1);
+    assert(memcmp(&ifp.ra.router_ll, &r1, 16) == 0);
+
+    assert(dhcp6_update_ra_state(&ifp, &ra1, 31000ULL) == 0);
+    assert(memcmp(&ifp.ra.router_ll, &r1, 16) == 0);
+    assert(dhcp6_update_ra_state(&ifp, &ra2, 41000ULL) == 0);
+    assert(memcmp(&ifp.ra.router_ll, &r1, 16) == 0);
+
+    /* 4) Primary router steps down (lifetime=0) => failover to fe80::2 */
+    struct dhcp6_ra_info ra1_down = ra1;
+    ra1_down.router_lifetime = 0;
+    ra1_down.last_seen_epoch = 1050;
+    assert(dhcp6_update_ra_state(&ifp, &ra1_down, 51000ULL) == 0);
+    assert(memcmp(&ifp.ra.router_ll, &r2, 16) == 0);
+    assert(ifp.ra.router_lifetime == 1800);
+    assert(ifp.ra.m_flag == 1 && ifp.ra.a_flag == 1 && ifp.ra.has_rdnss == 1);
+
+    /* 5) Last remaining default router steps down (lifetime=0) => no default gw */
+    struct dhcp6_ra_info ra2_down = ra2;
+    ra2_down.router_lifetime = 0;
+    ra2_down.m_flag = 0;
+    ra2_down.a_flag = 0;
+    ra2_down.has_rdnss = 0;
+    ra2_down.last_seen_epoch = 1060;
+    assert(dhcp6_update_ra_state(&ifp, &ra2_down, 61000ULL) == 0);
+    assert(ifp.ra.router_lifetime == 0);
+    assert(IN6_IS_ADDR_UNSPECIFIED(&ifp.ra.router_ll));
+    assert(ifp.ra.m_flag == 0 && ifp.ra.a_flag == 0 && ifp.ra.has_rdnss == 0);
 }
 
 static void test_format_status_json(void) {
@@ -595,12 +690,18 @@ static void test_format_status_json(void) {
     ifaces[3].role = IF_ROLE_IGNORED;
     ifaces[3].managed = 1;
     ifaces[3].sock_fd = -1;
+    snprintf(ifaces[3].ssid, MAX_SSID_LEN, "\xe6\xa0\xa1\xe5\x9b\xad\xe7\xbd\x91WiFi");
+
+    ifaces[1].role = IF_ROLE_CELLULAR;
+    snprintf(ifaces[1].ssid, MAX_SSID_LEN, "Bad\xff\xe4\xb8");
 
     char buf[8192];
     int len = dhcp6_format_status_json(buf, sizeof(buf), &meta, &cfg, ifaces, 4);
     assert(len > 0);
-    assert(strstr(buf, "\"version\": \"2.0.0\"") != NULL);
+    assert(strstr(buf, "\"version\": \"" DHCP6NA_VERSION "\"") != NULL);
     assert(strstr(buf, "\"ssid\": \"Campus\\\"Wi\\\\Fi\\u0001\"") != NULL);
+    assert(strstr(buf, "\"ssid\": \"\xe6\xa0\xa1\xe5\x9b\xad\xe7\xbd\x91WiFi\"") != NULL);
+    assert(strstr(buf, "\"ssid\": \"Bad\\ufffd\\ufffd\\ufffd\"") != NULL);
     assert(strstr(buf, "\"role\": \"cellular\"") != NULL);
     assert(strstr(buf, "\"addr\": \"2001:db8::42\"") != NULL);
     assert(strstr(buf, "\"2001:db8:1::1/56\"") != NULL);
@@ -621,6 +722,7 @@ int main(void) {
     test_parse_ra();
     test_classify_iface_role();
     test_detect_network_mode();
+    test_update_ra_state();
     test_format_status_json();
     printf("All dhcp6na unit tests passed!\n");
     return 0;

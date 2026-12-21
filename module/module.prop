@@ -1,7 +1,8 @@
 id=dhcpv6_ng
 name=DHCPv6 Client NG (Android 11-17)
-version=v2.0.0
-versionCode=20261217
+version=v2.0.1
+versionCode=20261221
 author=silicer
 description=Zero-polling Stateful DHCPv6 (IA_NA) daemon for Android 11-17+ with auto WLAN/Cellular/RA recognition, AF_PACKET UDP/546 bypass, and KernelSU WebUI.
 action=true
+updateJson=https://github.com/silicer/android-dhcpv6-ng/releases/latest/download/update.json

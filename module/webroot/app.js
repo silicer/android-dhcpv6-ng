@@ -12,10 +12,11 @@
   let lastStatus = null;
   let statusFetchedAtMs = 0;
   let configDirty = false;
+  let configLoadedFromDevice = false;
   let pollTimer = null;
 
   const DEMO_STATUS = {
-    version: "2.0.0",
+    version: "2.0.1",
     pid: 18420,
     running: true,
     started_epoch: Math.floor(Date.now() / 1000) - 3672,
@@ -247,12 +248,17 @@
 
   function netModeBadge(mode) {
     switch (mode) {
-      case "slaac_dhcpv6": return { label: "SLAAC + DHCPv6", cls: "badge-ok" };
-      case "dhcpv6_only":  return { label: "DHCPv6 Only", cls: "badge-info" };
-      case "slaac_only":   return { label: "SLAAC Only", cls: "badge-neutral" };
-      case "ipv4_only":    return { label: "IPv4 Only", cls: "badge-neutral" };
-      default:             return { label: "检测中", cls: "badge-warn" };
+      case "slaac_dhcpv6":  return { label: "SLAAC + DHCPv6", cls: "badge-ok" };
+      case "slaac_probing": return { label: "SLAAC (探测 DHCPv6)", cls: "badge-warn" };
+      case "dhcpv6_only":   return { label: "DHCPv6 Only", cls: "badge-info" };
+      case "slaac_only":    return { label: "SLAAC Only", cls: "badge-neutral" };
+      case "ipv4_only":     return { label: "IPv4 Only", cls: "badge-neutral" };
+      default:              return { label: "检测中", cls: "badge-warn" };
     }
+  }
+
+  function isUlaAddr(ip) {
+    return /^[fF][cCdD][0-9a-fA-F]{0,2}:/.test(String(ip || ""));
   }
 
   function stateBadge(state) {
@@ -305,10 +311,11 @@
         ? Math.min(100, Math.max(0, Math.round((elapsed / vlft) * 100)))
         : 100;
 
+      const ulaTag = isUlaAddr(lease.addr) ? " · ULA" : "";
       leaseHtml = `
         <div class="lease-box" data-iface-lease="${escapeHtml(iface.name)}">
           <div class="kv">
-            <span class="k">DHCPv6 /128 地址${lease.rapid_commit ? " · Rapid Commit" : ""}</span>
+            <span class="k">DHCPv6 /128 地址${ulaTag}${lease.rapid_commit ? " · Rapid Commit" : ""}</span>
             <button type="button" class="copy-chip mono" data-copy="${escapeHtml(lease.addr)}">${escapeHtml(lease.addr)}/128</button>
           </div>
           <div class="progress-track">
@@ -324,7 +331,9 @@
       `;
     } else {
       const idleMsg = iface.state === "DORMANT"
-        ? "当前网络无 DHCPv6 需求（M=0），客户端已进入零发包静默状态。"
+        ? ((ra.received && ra.m_flag)
+            ? "RA 宣告 M=1 但未收到 DHCPv6 响应，已关闭 Socket 进入静默省电状态（收到新 RA 或点击“续租 / 探测”时自动重试）。"
+            : "当前网络无 DHCPv6 需求（M=0），客户端已进入零发包静默状态。")
         : "暂未获取 DHCPv6 /128 租约。";
       leaseHtml = `<div class="lease-box"><span class="hint">${idleMsg}</span></div>`;
     }
@@ -391,7 +400,7 @@
     const pillText = $("daemon-pill-text");
     const toggleBtn = $("btn-toggle");
 
-    $("version-badge").textContent = `v${data.version || "2.0.0"}`;
+    $("version-badge").textContent = `v${data.version || "2.0.1"}`;
 
     if (data.running) {
       pill.className = "status-pill status-running";
@@ -425,7 +434,13 @@
     const skipped = ifaces.filter((i) => !i.managed);
 
     const managedList = $("managed-ifaces-list");
-    if (managed.length === 0) {
+    if (!data.running) {
+      managedList.innerHTML = `
+        <section class="card">
+          <p class="hint" style="margin:0;">守护进程当前未运行，启动服务后将自动检测并接管活跃接口。</p>
+        </section>
+      `;
+    } else if (managed.length === 0) {
       managedList.innerHTML = `
         <section class="card">
           <p class="hint" style="margin:0;">当前没有已连接或受管的活跃 WLAN / 以太网接口。</p>
@@ -534,13 +549,20 @@
     if (rawJson) {
       try {
         const parsed = JSON.parse(rawJson);
+        if (parsed.config) {
+          configLoadedFromDevice = true;
+        }
+        if (!alive) {
+          parsed.interfaces = [];
+          parsed.active_sockets = 0;
+        }
         parsed.running = alive;
         renderStatus(parsed);
         return;
       } catch (_) {}
     }
     renderStatus({
-      version: "2.0.0",
+      version: "2.0.1",
       pid: 0,
       running: alive,
       started_epoch: 0,
@@ -550,15 +572,18 @@
       udp546_holder: "--",
       active_sockets: 0,
       client_duid: "",
-      config: lastStatus?.config || DEMO_STATUS.config,
+      config: lastStatus?.config || null,
       interfaces: []
     });
+    if (hasKsu && !configDirty && !configLoadedFromDevice) {
+      await loadConfigDirectly(true);
+    }
   }
 
   async function fetchLogs() {
     if (!hasKsu) {
       $("log-box").textContent = [
-        "2026-12-16 16:10:01 [dhcp6na] Daemon v2.0.0 started (mode=raw, iface_mode=auto, alarm=BOOTTIME_ALARM, udp546=NetworkStack (PID 1412))",
+        "2026-12-16 16:10:01 [dhcp6na] Daemon v2.0.1 started (mode=raw, iface_mode=auto, alarm=BOOTTIME_ALARM, udp546=NetworkStack (PID 1412))",
         "2026-12-16 16:10:02 [dhcp6na] wlan0: RA received (M=1 O=1 A=1 RDNSS=1 lft=1800)",
         "2026-12-16 16:10:02 [dhcp6na] wlan0: Lease bound: 2001:db8:100::42 (plft=1800s, vlft=3600s, t1=900s, t2=1440s, rapid-commit)"
       ].join("\n");
@@ -569,10 +594,11 @@
     $("log-box").scrollTop = $("log-box").scrollHeight;
   }
 
-  async function loadConfigDirectly() {
+  async function loadConfigDirectly(silent) {
     if (!hasKsu) {
       populateConfigForm(DEMO_STATUS.config);
       configDirty = false;
+      configLoadedFromDevice = true;
       return;
     }
     const res = await execKsu(`cat "${CONF_FILE}" 2>/dev/null`);
@@ -600,8 +626,13 @@
       disable_captive_portal: Number(map.DISABLE_CAPTIVE_PORTAL || 0),
       verbose: Number(map.VERBOSE || 0)
     });
+    if (res.errno === 0) {
+      configLoadedFromDevice = true;
+    }
     configDirty = false;
-    showToast("已读取当前配置文件");
+    if (!silent) {
+      showToast("已读取当前配置文件");
+    }
   }
 
   async function saveConfig(e) {
@@ -644,6 +675,7 @@
 
     if (res.errno === 0) {
       configDirty = false;
+      configLoadedFromDevice = true;
       const reloaded = res.stdout.includes("__RELOADED__");
       showToast(reloaded ? "配置已保存并热加载" : "配置已保存，启动服务后生效");
       await fetchStatus(reloaded);
@@ -664,7 +696,7 @@
           p.classList.toggle("active", p.id === `tab-${name}`);
         });
         if (name === "logs") fetchLogs();
-        if (name === "config" && !configDirty && !lastStatus?.config) loadConfigDirectly();
+        if (name === "config" && !configDirty && !configLoadedFromDevice) loadConfigDirectly(true);
       });
     });
   }
@@ -731,7 +763,7 @@
     $("config-form").addEventListener("input", () => { configDirty = true; });
     $("config-form").addEventListener("change", () => { configDirty = true; });
     $("config-form").addEventListener("submit", saveConfig);
-    $("btn-reload-cfg").addEventListener("click", loadConfigDirectly);
+    $("btn-reload-cfg").addEventListener("click", () => loadConfigDirectly(false));
 
     $("btn-refresh-logs").addEventListener("click", fetchLogs);
     $("btn-copy-logs").addEventListener("click", () => {

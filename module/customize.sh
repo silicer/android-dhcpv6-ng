@@ -26,7 +26,7 @@ if [ -f "$DATA_DIR/duid" ]; then
 fi
 if [ -f "$DATA_DIR/bin/dhcp6na" ]; then
   cp -f "$DATA_DIR/bin/dhcp6na" "$WORK_TMP/dhcp6na.bak"
-  ui_print "- Preserved custom dhcp6na binary"
+  ui_print "- Preserved custom dhcp6na binary (overrides bundled ABI binary)"
 fi
 
 # Clean replace runtime data directory (removes obsolete v1 scripts & prevents nested dirs)

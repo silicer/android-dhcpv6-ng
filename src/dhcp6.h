@@ -14,7 +14,7 @@
 #include <sys/types.h>
 #include <time.h>
 
-#define DHCP6NA_VERSION "2.0.0"
+#define DHCP6NA_VERSION "2.0.1"
 
 /* DHCPv6 Message Types (RFC 8415) */
 #define DHCP6_SOLICIT     1
@@ -57,9 +57,15 @@
 #define MAX_SLAAC_ADDRS   8
 #define MAX_SSID_LEN      33
 #define MAX_CUSTOM_IFACES 8
-#define MAX_REQUEST_RETRY 5
-#define MAX_CONFIRM_RETRY 2
-#define MAX_LOG_BYTES     524288
+#define MAX_REQUEST_RETRY      5
+#define MAX_CONFIRM_RETRY      2
+#define MAX_LOG_BYTES          524288
+#define MAX_RA_ROUTERS         4
+#define MAX_M1_SOLICIT_TRIES   4
+#define MAX_RS_TRIES           3
+#define RS_INTERVAL_MS         4000ULL
+#define M1_DORMANT_COOLDOWN_MS 300000ULL
+#define RTPROT_DHCP6NA         186
 
 #ifndef IFF_LOWER_UP
 #define IFF_LOWER_UP (1U << 16)
@@ -89,6 +95,7 @@ enum net_mode {
     NET_MODE_DETECTING = 0,
     NET_MODE_IPV4_ONLY,
     NET_MODE_SLAAC_ONLY,
+    NET_MODE_SLAAC_PROBING,
     NET_MODE_DHCP6_ONLY,
     NET_MODE_SLAAC_DHCP6
 };
@@ -119,6 +126,18 @@ struct dhcp6_ra_info {
     struct in6_addr router_ll;
     time_t last_seen_epoch;
     uint64_t last_seen_ms;
+};
+
+struct dhcp6_ra_router {
+    int active;
+    struct in6_addr ll;
+    uint16_t lifetime;
+    int m_flag;
+    int o_flag;
+    int a_flag;
+    int has_rdnss;
+    uint64_t expires_ms;
+    time_t last_seen_epoch;
 };
 
 struct dhcp6_lease {
@@ -182,6 +201,7 @@ struct dhcp6_iface {
     int slaac_count;
 
     struct dhcp6_ra_info ra;
+    struct dhcp6_ra_router ra_routers[MAX_RA_ROUTERS];
 
     enum client_state state;
     uint32_t iaid;
@@ -202,12 +222,18 @@ struct dhcp6_iface {
     int use_packet;
     int android_table;
     int default_route_ok;
+    int own_default_route;
     int dns_nat_active;
     int dns_nat_failed;
     struct in6_addr active_dns_nat;
 
     int rs_sent;
+    int rs_count;
+    uint64_t next_rs_ms;
     int probe_attempts;
+    int solicit_tx_count;
+    int m1_no_offer;
+    uint64_t m1_dormant_until_ms;
     int req_retries;
     int req_fail_count;
     int confirm_retries;
@@ -285,6 +311,9 @@ int dhcp6_parse_message(const uint8_t *buf, size_t len, uint8_t *msg_type,
 int dhcp6_parse_ra(const uint8_t *buf, size_t len, const struct in6_addr *src_ll,
                    struct dhcp6_ra_info *out);
 
+int dhcp6_update_ra_state(struct dhcp6_iface *ifp, const struct dhcp6_ra_info *new_ra,
+                          uint64_t now_ms);
+
 enum if_role dhcp6_classify_iface_role(const char *name, unsigned short arptype,
                                        unsigned int flags, int has_wireless,
                                        int nl80211_iftype);
@@ -309,7 +338,9 @@ int nl_addr_configure(int ifindex, const struct in6_addr *addr,
 int nl_find_android_table(const char *iface, int ifindex);
 int nl_check_and_sync_default_route(int ifindex, int table_id,
                                     const struct in6_addr *ra_gw,
-                                    int *out_route_ok);
+                                    int *out_route_ok,
+                                    int *out_own_route);
+int nl_remove_own_default_route(int ifindex, int table_id);
 
 int nl80211_query_iface(int ifindex, int *out_iftype, char *out_ssid, size_t ssid_cap);
 int sysfs_read_iface_meta(const char *name, unsigned short *out_arptype, int *out_has_wireless);

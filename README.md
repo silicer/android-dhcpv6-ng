@@ -63,7 +63,7 @@ make zip
 - `MODE="raw"`：默认 `AF_PACKET` + BPF 旁路；改为 `auto` 则先尝试标准 UDP/546 并自动回退。
 - `PROBE_WHEN_M0="once"`：RA `M=0` 时最多快速探测 4 秒后静默；设为 `strict` 则严格零发包。
 - `SYNC_ANDROID_ROUTE="1"`：自动同步接口独立策略路由表默认路由。
-- `DNS_MODE="auto"`：仅在无 IPv4 且无 RA RDNSS 时自动启用 53 端口重定向（支持 `auto` / `always` / `off`）。
+- `DNS_MODE="auto"`：仅在无 IPv4 且无 RA RDNSS 时自动启用 53 端口重定向（支持 `auto` / `always` / `off`）。注意：在既无 IPv4 又无 RA RDNSS 的极端纯 DHCPv6 网络下，Android `IpClient` 需在 Wi-Fi 静态设置中配置占位 IPv6 DNS 才能完成校验并发出 53 端口报文供 `ip6tables` DNAT 接管。
 - `DISABLE_CAPTIVE_PORTAL="0"`：纯 IPv6 无 SLAAC 网络可设为 `1` 关闭系统断网误判。
 - `VERBOSE="0"`：设为 `1` 输出详细调试日志。
 

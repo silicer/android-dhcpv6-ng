@@ -13,13 +13,13 @@ fi
 if [ -x "$DNS_SCRIPT" ]; then
   "$DNS_SCRIPT" clear-all
 elif command -v ip6tables >/dev/null 2>&1; then
-  for chain in $(ip6tables -w -t nat -S 2>/dev/null | awk '/^-N DHCP6_DNS/ {print $2}'); do
-    ip6tables -w -t nat -S OUTPUT 2>/dev/null | awk -v c="$chain" '$1 == "-A" && $2 == "OUTPUT" && $(NF - 1) == "-j" && $NF == c { $1 = "-D"; print }' | while IFS= read -r rule; do
+  for chain in $(ip6tables -w 5 -t nat -S 2>/dev/null | awk '/^-N DHCP6_DNS/ {print $2}'); do
+    ip6tables -w 5 -t nat -S OUTPUT 2>/dev/null | awk -v c="$chain" '$1 == "-A" && $2 == "OUTPUT" && $(NF - 1) == "-j" && $NF == c { $1 = "-D"; print }' | while IFS= read -r rule; do
       # shellcheck disable=SC2086
-      ip6tables -w -t nat $rule 2>/dev/null
+      ip6tables -w 5 -t nat $rule 2>/dev/null
     done
-    ip6tables -w -t nat -F "$chain" 2>/dev/null
-    ip6tables -w -t nat -X "$chain" 2>/dev/null
+    ip6tables -w 5 -t nat -F "$chain" 2>/dev/null
+    ip6tables -w 5 -t nat -X "$chain" 2>/dev/null
   done
 fi
 

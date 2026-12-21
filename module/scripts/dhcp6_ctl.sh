@@ -36,10 +36,10 @@ read_live_pid() {
 
 find_binary() {
   abi="$(getprop ro.product.cpu.abi 2>/dev/null)"
-  if [ -x "$DATA_DIR/bin/dhcp6na-$abi" ]; then
-    echo "$DATA_DIR/bin/dhcp6na-$abi"
-  elif [ -x "$DATA_DIR/bin/dhcp6na" ]; then
+  if [ -x "$DATA_DIR/bin/dhcp6na" ]; then
     echo "$DATA_DIR/bin/dhcp6na"
+  elif [ -x "$DATA_DIR/bin/dhcp6na-$abi" ]; then
+    echo "$DATA_DIR/bin/dhcp6na-$abi"
   else
     echo ""
   fi
@@ -119,6 +119,9 @@ cmd_stop() {
     fi
     rm -f "$PID_FILE"
   fi
+  if [ -x "$DNS_SCRIPT" ]; then
+    "$DNS_SCRIPT" clear-all >/dev/null 2>&1 || true
+  fi
 }
 
 cmd_signal() {
@@ -145,6 +148,10 @@ cmd_cleanup() {
   done
   rm -f "$RUN_DIR"/ll_* "$RUN_DIR"/monitor.fifo "$RUN_DIR"/monitor.pid \
         "$RUN_DIR"/*.tmp.* "$DATA_DIR"/duid.tmp.*
+  if ! read_live_pid >/dev/null 2>&1; then
+    [ -x "$DNS_SCRIPT" ] && "$DNS_SCRIPT" clear-all >/dev/null 2>&1
+    rm -f "$RUN_DIR"/lease_*
+  fi
 }
 
 cmd_status() {
